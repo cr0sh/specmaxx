@@ -1,0 +1,37 @@
+{
+  "id": "thinkingmachines/Inkling-2-Mini",
+  "sha": "c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+  "gated": false,
+  "private": false,
+  "tags": [
+    "transformers",
+    "safetensors",
+    "inkling2_loop",
+    "image-text-to-text",
+    "conversational",
+    "moe",
+    "license:apache-2.0",
+    "eval-results",
+    "endpoints_compatible",
+    "8-bit",
+    "modelopt",
+    "region:us"
+  ],
+  "safetensors": {
+    "parameters": {
+      "F32": 247848,
+      "BF16": 1927217664,
+      "F8_E4M3": 4076863488,
+      "U8": 20384317440
+    },
+    "total": 26388646440
+  },
+  "siblings": [
+    {
+      "rfilename": "config.json"
+    },
+    {
+      "rfilename": "hf_quant_config.json"
+    }
+  ]
+}

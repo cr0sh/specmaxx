@@ -83,7 +83,8 @@ pre-norm decoder layers from `MixerParams` + `FfnParams` (+ optional `residual`,
   `norm → mixer|ffn → residual` (Nemotron-H, whose `hybrid_override_pattern` makes each layer a Mamba-2,
   attention or MoE block).
 
-**Cross-layer sharing** names an earlier layer by index: `MlaAttentionBlock.kvCacheFromLayer` (Mistral Large 4:
+**Cross-layer sharing** names an earlier layer by index (loop weights too: `LayerSpec.weightsFromLayer`, see
+["Looped layers (shared weights)"](#looped-layers-shared-weights)): `MlaAttentionBlock.kvCacheFromLayer` (Mistral Large 4:
 read another layer's latent; no `kv_a`, no cache), `CsaGlobalSpec.kvCacheFromLayer` (DeepSeek-V4.1: read a
 source's compressed KV; no compressor), `SparseSelection {kind: 'reuse'}` (GLM-5.3, Mistral, DeepSeek "Reuse": take
 the nearest earlier indexer's top-k; no indexer ops, no key cache, no indexer weights) and `IndexerSpec.ownsKeys:
@@ -121,6 +122,62 @@ New block kinds (lowered in `src/sim/lower/{csa,hyperConnection,ngram,shortConv}
 
 **Lowering** (§5, `src/sim/lower/lower.ts: lowerModel`) turns spec + workload step + quantization +
 parallelism into the ops ONE device runs per stage, with concrete shapes and dtypes (§3).
+
+### Looped layers (shared weights)
+
+`src/sim/ir/loop.ts: LoopConfig, layerApplications, validateLoopConfig, asApplication, weightOwner, blockKeys,
+weightGroups, weightGroupBlocks, distinctWeightLayers`; `LayerSpec.weightsFromLayer` (`ir/model.ts`). A looped transformer
+(Inkling-2-Mini, `text_config.loop_config`) runs a core range of its n weight layers `[coreStart, coreEnd)` P times
+(`numPasses`) with the SAME weights. The IR lists every layer **application** in execution order in
+`ModelSpec.layers`:
+
+    ids 0..coreStart−1,  (coreStart..coreEnd−1) × P,  coreEnd..n−1
+    applications = coreStart + P·(coreEnd − coreStart) + (n − coreEnd)
+
+Inkling-2-Mini (n 24, core [6, 18), P 3): 6 + 3·12 + 6 = **48** applications over 24 weight layers. Each repeat
+(pass k ≥ 1, named `layer.<id>.pass<k>`) sets `weightsFromLayer` to the execution index of its id's pass-0
+application, always the original owner (no chains): Mini's pass 1 starts at index 18 and pass 2 at index 30, both
+with `weightsFromLayer 6`; the tail starts at index 42 with id 18. A family builds each application from its
+`layerId` (so local vs global attention, dense vs MoE and quantization follow the ORIGINAL layer id) and wraps it
+with `asApplication`. P = 1 (or no loop) gives ids 0..n−1 without any `weightsFromLayer` key: a model identical to
+the non-looped build, bit for bit.
+
+A **weight group** is an owner and the layers whose `weightsFromLayer` names it. Blocks are identified by their key
+(`blockKeys`: the block name, plus its occurrence index if a name repeats in a layer); blocks of a group with the
+same key are the same weights. A group stores the **distinct blocks of its members** (`weightGroupBlocks`): the
+owner's blocks, plus any block that only repeats run. That last part is for group weights the owner (pass 1) does
+not execute: Inkling-2's loop gate (the per-core-layer `controllers`) is shared by all passes of a core layer but run
+only from pass 2 on, so a later `loop_gate` block sits in the pass ≥ 2 applications and is still counted once.
+
+    P_group = Σ_{distinct blocks b of the group's members} P_b
+
+What is per application and what is per weight group:
+
+| quantity                                 | counted                                    | where                                                         |
+| ---------------------------------------- | ------------------------------------------ | ------------------------------------------------------------- |
+| ops: FLOPs, weight READS, MoE routing    | per application (P× for the core)          | `lowerModel`, unchanged                                       |
+| KV / conv state, activations             | per application (each pass has its own KV) | `stageSequenceStateBytesPerSeq`, unchanged                    |
+| total parameters                         | per weight group (once)                    | `params.ts: countParams`                                      |
+| active parameters                        | per application (effective) or per owner   | `activeParamsPerToken` / `activeParamsFirstPass`              |
+| resident weight bytes, offloaded experts | once per pipeline stage holding the group  | `memory.ts: stageWeightBytes`, `stageTierBreakdown` (§8, §12) |
+
+- **Hardware-limit assumption: each pass re-reads the shared weights from device memory.** A decode step of Mini
+  reads the core's weights 3 times; no on-chip cache (L2 / SRAM) keeps them across passes. If the core fits on chip
+  the real step can be faster; the bound here is the memory-bandwidth one, the conservative choice.
+- **KV per application**: each pass attends with its own K/V (the passes see different hidden states), so a global
+  layer id in the core holds P caches. Mini's global ids 5, 11, 17, 23 with 11 and 17 in the core give 8 global
+  applications (5, 11×3, 17×3, 23), not 4; local (sliding-window) applications stay capped at their window.
+- **Validation** (`ir/validateModel.ts: modelSpecErrors`): `weightsFromLayer` is an integer index of an EARLIER
+  layer that owns its weights (no chains); the layer has every block of its owner under the same key with the same
+  configuration (the block's JSON without `name` and `residual_mix.candidates`, `kvCacheFromLayer` reduced to its
+  presence); an extra block (repeat-only group weights) must match the same block of earlier repeats. Draft layers
+  may not set it.
+  `validateLoopConfig`: `0 ≤ coreStart < coreEnd ≤ n`, P an integer ≥ 1.
+- Weights that are truly per application (not shared by the passes) cannot sit in a layer with `weightsFromLayer`;
+  they would go in a layer of their own. Inkling-2 has none (its loop gate is shared).
+- Attention Residuals (`attn_res`) in a looped model: candidates follow the LAYER ID, not the application index
+  (each pass restarts from the prelude's block states), so a family builds them from `layerId` like everything else.
+- The UI's layer count is the application count; `distinctWeightLayers(model)` gives the owners (Mini: 24).
 
 ### Dtypes, math and accumulate
 
@@ -251,7 +308,8 @@ set `ModuleQuant.gemmInput`.
 
 ### Parameter counts
 
-`src/sim/ir/params.ts`: `blockParams`, `activeBlockParams`, `countParams`, `activeParamsPerToken`. Logical
+`src/sim/ir/params.ts`: `blockParams`, `activeBlockParams`, `countParams`, `activeParamsPerToken`,
+`activeParamsFirstPass`. Logical
 totals (unsharded), used to sanity-check mappers against published sizes.
 
 - gqa: `h·(heads + 2·kvHeads)·hd` (+ `h·heads·hd` with an output gate) + `heads·hd·h` (o) + biases + `2·hd`
@@ -291,34 +349,48 @@ totals (unsharded), used to sanity-check mappers against published sizes.
   table and add the gathered rows `rowsPerToken·rowDim`: the table counts toward weight memory and total
   params, not active params.
 - short_conv: `dim·K`.
+- loop_gate: `G·(2h·r + 2·r·h) + [C > 0] G·h` (down `2h → r`, forget and gain `r → h` per gate, plus one learned
+  message query per gate; `params.ts: blockParams`). Inkling-2-Mini per core layer: 3 + 1 gates, r 64, h 2304:
+  4·589,824 + 4·2304 = 2,368,512 (the checkpoint's `controllers.*` and its share of
+  `middle_cycle_cross_pass_{queries,kv_queries}`); 28.4 M for the 12 core layers. The block sits only in the repeats
+  and counts once per weight group, so `activeParamsFirstPass` leaves it out (pass 1 does not run it) and
+  `activeParamsPerToken` counts it once per repeat.
 - Final norm: `h` (rmsnorm), `2·h` (layernorm), 0 (`'none'`).
+- Looped layers (["Looped layers (shared weights)"](#looped-layers-shared-weights)): `countParams` skips layers
+  with `weightsFromLayer`, `P = P_outer + Σ_{owners} Σ_blocks P_block`. `activeParamsPerToken` counts every
+  application, `P_active,eff = P_outer + Σ_{applications} P_active` (Mini's card: 5.4B with 3 passes);
+  `activeParamsFirstPass` counts owners only, `P_active,1 = P_outer + Σ_{owners} P_active` (card: 3.4B). Without a
+  loop the two are equal.
 
 ### First-class vs expressed
 
-| Feature                                                                          | How it is expressed                                                                                                                   | New op kind?       |
-| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| Sliding window                                                                   | `KvSelection {window}` on `AttentionOp`                                                                                               | no                 |
-| Top-k sparse attention                                                           | `KvSelection {topk}` + `IndexerOp` (no V, own key cache, emits indices)                                                               | **yes: indexer**   |
-| MLA                                                                              | GEMMs (incl. per-head absorb GEMMs) + `AttentionOp` with `kvHeads = 1`, qk ≠ v dims, latent `kvRead`/`kvWrite`; block `mla_attention` | no                 |
-| GatedDeltaNet / Mamba2 / linear attention                                        | `RecurrentOp` (fixed-size state, chunked vs step) + `causal_conv1d`, `gated_rmsnorm`; block `linear_attention`                        | **yes: recurrent** |
-| Gated attention output                                                           | `sigmoid_mul` + a wider q projection                                                                                                  | no                 |
-| MoE shared experts, dense first layers                                           | `MoeBlock.sharedExperts`; heterogeneous `layers[]`                                                                                    | no                 |
-| Latent MoE (experts at l < h; Muse Spark, Nemotron)                              | `MoeBlock.latentDim` → replicated `moe.latent_in` / `moe.latent_out` GEMMs (module `moe_latent`), experts and a2a at l (§5)           | no                 |
-| Per-expert output norm (Muse Spark `post_expert_norm`)                           | `MoeBlock.expertOutputNorm` → `rmsnorm`; with etp > 1 a reduce-scatter + sum-of-squares all-reduce (§5)                               | no                 |
-| Attention sinks (gpt-oss)                                                        | ignored (negligible cost)                                                                                                             | no                 |
-| DeepSeek-V4.1 CSA (K = V, window + compressed top-k, grouped low-rank output)    | block `csa_attention`; one `AttentionOp` with `secondaryKv` (§5 "CSA")                                                                | no                 |
-| Hyper-connections (Qwen Gated Residual, mHC)                                     | blocks `hc_pre` / `hc_post` → GEMMs + `hc_collapse`, `hc_expand`, `sinkhorn`; `ModelSpec.residualStreams`                             | no                 |
-| n-gram / Engram tables                                                           | block `ngram_embedding` → `EmbeddingOp` gather + GEMMs + `ngram_gate`; `QuantConfig.lookupTables`                                     | no                 |
-| Short convs on branch outputs / K, V (Inkling)                                   | block `short_conv`; `GqaAttentionBlock.kvConvKernel` → `causal_conv1d`                                                                | no                 |
-| Relative-position bias (Inkling)                                                 | `GqaAttentionBlock.relativeBias` → two GEMMs                                                                                          | no                 |
-| KDA (low-rank gates, per-channel decay)                                          | `LinearAttentionBlock.variant 'kda'` + `gateRank` (+ `fullRankOutputGate`) → GEMMs + `RecurrentOp` (`gateElemsPerTokenPerHead`)       | no                 |
-| MLA sigmoid output gate (Kimi K3)                                                | `MlaAttentionBlock.outputGate` → `mla.g_proj` GEMM + `sigmoid_mul`                                                                    | no                 |
-| Latent MoE with a latent norm (Kimi K3)                                          | `MoeBlock.latentNorm` → `moe.latent_all_reduce` + `moe.latent_norm` before a row-parallel `moe.latent_out` (§5 "Latent MoE")          | no                 |
-| Attention Residuals (Kimi K3)                                                    | block `residual_mix` → one `residual_mix` elementwise op per sublayer; `attnResCollapse` before the head                              | no                 |
-| Pooled / gated / foreign-key / bounded indexers                                  | `IndexerSpec` optional fields → `IndexerOp.{keyPoolTokens, maxScoredKeys, keyWriteElemsPerToken, headWeights}` + `kv_pool`            | no                 |
-| Shared top-k (indexer reuse)                                                     | `SparseSelection {kind: 'reuse'}`: `KvSelection {topk}`, no `IndexerOp`                                                               | no                 |
-| Cross-layer KV sharing                                                           | `MlaAttentionBlock.kvCacheFromLayer`, `CsaGlobalSpec.kvCacheFromLayer`: no producer GEMMs, `kvWrite` 0                                | no                 |
-| Per-module weight formats (NVFP4 experts, FP8 attention, BF16 hyper-connections) | `QuantConfig.modules` per `WeightModule`, `linearGemm({ module })`                                                                    | no                 |
+| Feature                                                                          | How it is expressed                                                                                                                           | New op kind?       |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| Sliding window                                                                   | `KvSelection {window}` on `AttentionOp`                                                                                                       | no                 |
+| Top-k sparse attention                                                           | `KvSelection {topk}` + `IndexerOp` (no V, own key cache, emits indices)                                                                       | **yes: indexer**   |
+| MLA                                                                              | GEMMs (incl. per-head absorb GEMMs) + `AttentionOp` with `kvHeads = 1`, qk ≠ v dims, latent `kvRead`/`kvWrite`; block `mla_attention`         | no                 |
+| GatedDeltaNet / Mamba2 / linear attention                                        | `RecurrentOp` (fixed-size state, chunked vs step) + `causal_conv1d`, `gated_rmsnorm`; block `linear_attention`                                | **yes: recurrent** |
+| Gated attention output                                                           | `sigmoid_mul` + a wider q projection                                                                                                          | no                 |
+| MoE shared experts, dense first layers                                           | `MoeBlock.sharedExperts`; heterogeneous `layers[]`                                                                                            | no                 |
+| Latent MoE (experts at l < h; Muse Spark, Nemotron)                              | `MoeBlock.latentDim` → replicated `moe.latent_in` / `moe.latent_out` GEMMs (module `moe_latent`), experts and a2a at l (§5)                   | no                 |
+| Per-expert output norm (Muse Spark `post_expert_norm`)                           | `MoeBlock.expertOutputNorm` → `rmsnorm`; with etp > 1 a reduce-scatter + sum-of-squares all-reduce (§5)                                       | no                 |
+| Attention sinks (gpt-oss)                                                        | ignored (negligible cost)                                                                                                                     | no                 |
+| DeepSeek-V4.1 CSA (K = V, window + compressed top-k, grouped low-rank output)    | block `csa_attention`; one `AttentionOp` with `secondaryKv` (§5 "CSA")                                                                        | no                 |
+| Hyper-connections (Qwen Gated Residual, mHC)                                     | blocks `hc_pre` / `hc_post` → GEMMs + `hc_collapse`, `hc_expand`, `sinkhorn`; `ModelSpec.residualStreams`                                     | no                 |
+| n-gram / Engram tables                                                           | block `ngram_embedding` → `EmbeddingOp` gather + GEMMs + `ngram_gate`; `QuantConfig.lookupTables`                                             | no                 |
+| Short convs on branch outputs / K, V (Inkling)                                   | block `short_conv`; `GqaAttentionBlock.kvConvKernel` → `causal_conv1d`                                                                        | no                 |
+| Relative-position bias (Inkling)                                                 | `GqaAttentionBlock.relativeBias` → two GEMMs                                                                                                  | no                 |
+| KDA (low-rank gates, per-channel decay)                                          | `LinearAttentionBlock.variant 'kda'` + `gateRank` (+ `fullRankOutputGate`) → GEMMs + `RecurrentOp` (`gateElemsPerTokenPerHead`)               | no                 |
+| MLA sigmoid output gate (Kimi K3)                                                | `MlaAttentionBlock.outputGate` → `mla.g_proj` GEMM + `sigmoid_mul`                                                                            | no                 |
+| Latent MoE with a latent norm (Kimi K3)                                          | `MoeBlock.latentNorm` → `moe.latent_all_reduce` + `moe.latent_norm` before a row-parallel `moe.latent_out` (§5 "Latent MoE")                  | no                 |
+| Attention Residuals (Kimi K3)                                                    | block `residual_mix` → one `residual_mix` elementwise op per sublayer; `attnResCollapse` before the head                                      | no                 |
+| Pooled / gated / foreign-key / bounded indexers                                  | `IndexerSpec` optional fields → `IndexerOp.{keyPoolTokens, maxScoredKeys, keyWriteElemsPerToken, headWeights}` + `kv_pool`                    | no                 |
+| Shared top-k (indexer reuse)                                                     | `SparseSelection {kind: 'reuse'}`: `KvSelection {topk}`, no `IndexerOp`                                                                       | no                 |
+| Cross-layer KV sharing                                                           | `MlaAttentionBlock.kvCacheFromLayer`, `CsaGlobalSpec.kvCacheFromLayer`: no producer GEMMs, `kvWrite` 0                                        | no                 |
+| Looped layers with shared weights (Inkling-2-Mini)                               | one `LayerSpec` per application, repeats with `weightsFromLayer` (ir/loop.ts); weights counted once per owner / stage                         | no                 |
+| Loop message gates (Inkling-2-Mini `controllers.*`, passes ≥ 2)                  | block `loop_gate` in the repeats → `residual_mix` message read + `rmsnorm` + 2 grouped GEMMs (module `residual_mixer`) + `loop_gate_mix` (§5) | no                 |
+| Per-layer module formats (Inkling-2 NVFP4 / MXFP8 experts)                       | `QuantConfig.layerModules` by weight layer id → `lower/lower.ts: layerContext` per application (§5 "Module formats")                          | no                 |
+| Per-module weight formats (NVFP4 experts, FP8 attention, BF16 hyper-connections) | `QuantConfig.modules` per `WeightModule`, `linearGemm({ module })`                                                                            | no                 |
 
 ---
 
@@ -428,22 +500,23 @@ State per sequence = `heads·dk·dv` elements.
 `F = elems·flopsPerElem`; bytes are the op's explicit fields (activation read/write, weights, state, and
 `kvWriteBytes` for a write-only cache op, counted as KV writes).
 
-| fn             | FLOP / elem                                                      | fn                         | FLOP / elem                                      |
-| -------------- | ---------------------------------------------------------------- | -------------------------- | ------------------------------------------------ |
-| rmsnorm        | 4                                                                | layernorm                  | 8                                                |
-| residual_add   | 1                                                                | rope                       | 3                                                |
-| qk_norm        | 4                                                                | silu                       | 4                                                |
-| silu_mul       | 5                                                                | gelu_mul                   | 9                                                |
-| gelu           | 8                                                                | relu                       | 1                                                |
-| relu_mul       | 2                                                                | sigmoid_mul                | 5                                                |
-| gated_rmsnorm  | 9                                                                | causal_conv1d              | 2·kernelWidth                                    |
-| router_topk    | 5 per logit                                                      | moe_combine                | 2                                                |
-| hc_collapse    | 2·N per output elem                                              | hc_expand                  | 2N + 2 (mixing), else 2                          |
-| sinkhorn       | 4·iters per T·N² elem                                            | ngram_gate                 | 8 (two norm statistics, dot, sigmoid, fused add) |
-| kv_pool        | 4 (softmax weight, multiply, add)                                | causal_conv1d (+ residual) | 2·K + 1                                          |
-| kv_cache_write | 1 (cast to the KV format; §13 "Draft-cache prefill")             | candidate_score            | 2 (DFlash 2 selector multiply-add)               |
-| situ           | 9 (β·tanh(x/β) 5, sigmoid 3, multiply)                           | situ_mul                   | 15 (situ + tanh bound on `up` 5 + multiply)      |
-| residual_mix   | 6·C per output elem over C candidates (§5 "Attention Residuals") | relu2                      | 2 (max, square; ungated only)                    |
+| fn             | FLOP / elem                                                         | fn                         | FLOP / elem                                      |
+| -------------- | ------------------------------------------------------------------- | -------------------------- | ------------------------------------------------ |
+| rmsnorm        | 4                                                                   | layernorm                  | 8                                                |
+| residual_add   | 1                                                                   | rope                       | 3                                                |
+| qk_norm        | 4                                                                   | silu                       | 4                                                |
+| silu_mul       | 5                                                                   | gelu_mul                   | 9                                                |
+| gelu           | 8                                                                   | relu                       | 1                                                |
+| relu_mul       | 2                                                                   | sigmoid_mul                | 5                                                |
+| gated_rmsnorm  | 9                                                                   | causal_conv1d              | 2·kernelWidth                                    |
+| router_topk    | 5 per logit                                                         | moe_combine                | 2                                                |
+| hc_collapse    | 2·N per output elem                                                 | hc_expand                  | 2N + 2 (mixing), else 2                          |
+| sinkhorn       | 4·iters per T·N² elem                                               | ngram_gate                 | 8 (two norm statistics, dot, sigmoid, fused add) |
+| kv_pool        | 4 (softmax weight, multiply, add)                                   | causal_conv1d (+ residual) | 2·K + 1                                          |
+| kv_cache_write | 1 (cast to the KV format; §13 "Draft-cache prefill")                | candidate_score            | 2 (DFlash 2 selector multiply-add)               |
+| situ           | 9 (β·tanh(x/β) 5, sigmoid 3, multiply)                              | situ_mul                   | 15 (situ + tanh bound on `up` 5 + multiply)      |
+| residual_mix   | 6·C per output elem over C candidates (§5 "Attention Residuals")    | relu2                      | 2 (max, square; ungated only)                    |
+| loop_gate_mix  | 14 (two tanh 5 each, `1 − f`, two multiplies, add; §5 "Loop gates") |                            |                                                  |
 
 The DFlash 2 dynamic convs (§13 "Draft ops") are `causal_conv1d` ops with an explicit `flopsPerElem = 4·K` (base
 and dynamic taps, applied in both the prepare and the finish step).
@@ -1364,6 +1437,33 @@ statistic 2, normalize-and-score 2, weighted sum 2), read `C·T·h·bpe(act)`, w
 `2·h·bpe(hp)`. Replicated on every TP rank, like norms; no sequence state (the summaries live only within one
 forward pass, like activations). A PP boundary carries the running sum AND the stored summaries (§5 "PP split").
 
+### Loop gates
+
+`lower/loopGate.ts: lowerLoopGate` (block `loop_gate`, `ir/model.ts: LoopGateBlock`; Inkling-2-Mini `controllers.*`,
+transformers `modular_inkling2_loop.py: Inkling2LoopMessageGate, Inkling2LoopMessageAttentionResidual`). From the
+second pass of the loop core on, each core layer mixes a "message" m from the previous pass into the inputs of its
+attention (one gate each for the q, k and v inputs) and of its MLP (one gate). Per gate, per token:
+
+    m   = Softmax_j(⟨RMSNorm(v_j), q_g⟩) · v_j      over C candidates v_j (previous pass's middle block summaries + its final hidden state)
+    z   = W_down · [RMSNorm(x); RMSNorm(m)]            W_down: 2h → r
+    out = (1 − tanh(W_forget · z)) ⊙ x + tanh(W_gain · z) ⊙ m      W_forget, W_gain: r → h
+
+The builder (`builders.ts: DecoderLayerParams.loopGate`) puts a 3-gate `mixer_loop_gate` before the attention's
+pre-norm and a 1-gate `ffn_loop_gate` before the MLP's, in the REPEATS only (pass 1 has no message). Their weights
+are the core layer's, shared by its passes, and count once (§2 "Looped layers"). Inkling-2-Mini: r = `gate_rank` 64,
+C = 2 (`families/inkling2.ts: messageCandidates`: the attention-residual block boundaries inside the core).
+Ops per block (T tokens, G gates), replicated on every TP rank like norms, no sequence state:
+
+| op             | shape / bytes                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `message_read` | `residual_mix`, `G·T·h` outputs, `6·C` FLOP each; read `C·T·h` (shared by the gates), write `G·T·h`; weights `G·h` |
+| `norm`         | weight-free `rmsnorm` over `(1+G)·T·h` (x once, each message)                                                      |
+| `down`         | GEMM batch G, m T, k 2h, n r (module `residual_mixer`, default highPrecision)                                      |
+| `forget_gain`  | GEMM batch G, m T, k r, n 2h (`outParts [h, h]`)                                                                   |
+| `mix`          | `loop_gate_mix`, `G·T·h` outputs, 14 FLOP each; read `(1+3G)·T·h`, write `G·T·h`                                   |
+
+Per decode token a gated Mini application reads 4.7 MB of gate weights (bf16), ~5% of that application's bytes.
+
 ### Hyper-connections
 
 `lower/hyperConnection.ts: lowerHcPre, lowerHcPost`. Replicated on every TP rank, like norms; no sequence state.
@@ -1453,6 +1553,23 @@ are vector work, not costed (§9; the softmax itself is, §7 "Attention softmax"
 (§2): its weight format, GEMM input dtype (math) and sparsity come from `QuantConfig.modules` with the fallback
 rule. The router (`{ weights: highPrecision }`) and the LM head (`{ weights: lmHead, gemmInput: lmHeadGemmInput }`)
 pass an explicit format and are always dense.
+
+**Per-layer formats** (`QuantConfig.layerModules`, `lower/lower.ts: layerContext`, `ir/loop.ts: weightLayerIds`):
+entries `{ layers: [from, to), modules }` over WEIGHT layer ids (checkpoint numbering; every application of a looped
+layer id takes that id's formats) replace `modules[class]` there, a later entry winning. `lowerModel` and the memory
+fit (`stageWeightBytes`, `stageTierBreakdown`) lower each layer with its resolved context; without entries the
+context is the same object (results unchanged bit for bit). Validation: each range inside `[0, distinctWeightLayers)`.
+The HF loader fills it only for readings that mark their per-layer formats authoritative (`perLayer`): Inkling-2's
+`hf_quant_config.json` (`quant_method: "inkling2"`, `quant/inkling2.ts`; repos thinkingmachines/Inkling-2-Mini and
+Inkling-2-small at HF main) lists every tensor in a parameter group: attention (incl. the output gate, relative and
+sink projections, convs), router weight, loop gates, embedding and unembedding bf16; routed experts nvfp4 W4A4
+(`required_activation_quantization` nvfp4_e2m1, e4m3 scale per 16) in layers 0–19 (Mini) / 0–39 (Small) and mxfp8 W8A8
+(e8m0 scale per 32) in layers 20–23 / 40–47; no KV quantization (bf16 KV). It takes precedence over the same repos'
+config.json `{modelopt, NVFP4}` block (as SGLang does), which would make every linear NVFP4. With one format per class
+the MXFP8 layers would be undercounted by ~12% of the expert bytes (Mini 13.76 GB vs 15.67 GB). Sources:
+https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/hf_quant_config.json,
+https://huggingface.co/thinkingmachines/Inkling-2-small/blob/main/hf_quant_config.json (fixtures in
+`src/sim/models/__fixtures__/`).
 
 ### Linear-attention sharding
 
@@ -1873,6 +1990,12 @@ stage's first layer):
 A cross-layer source (shared KV cache, reused top-k,
 shared indexer keys) on an earlier stage than its consumer produces a `simulate` warning
 (`engine/simulate.ts: crossStageWarnings`); its transfer is not costed (§9).
+
+Looped layers ([§2 "Looped layers (shared weights)"](#looped-layers-shared-weights)) are split as applications: L is
+the application count (Mini: 48), so a boundary may fall inside a pass. A stage that runs any application of a
+shared weight group stores its own copy of those weights (a stage cannot read another stage's memory), once per
+stage however many of its applications it runs; `engine/validate.ts: sharedWeightStageWarnings` warns when a group
+spans stages.
 
 Decode with pp > 1 additionally returns sampled uint32 IDs from the last stage to stage 0:
 `S_return = b_mb·qLen·4 B = b_mb·(k+1)·4 B` (plain decode k = 0). One `send_recv`,
@@ -2995,6 +3118,13 @@ Per device of stage s:
 - `maxSequencesPerReplica = floor(min_s (cap − W_s − act_s − reserve − staging_s)/state_s)` (Infinity when no
   stage keeps per-sequence state). The activation peak is the one at the evaluated batch, so this is an estimate.
   With KV-cache offload, each tier's own bound caps it too (`tierMaxSequencesPerReplica`, §12).
+- Looped layers (§2 ["Looped layers (shared weights)"](#looped-layers-shared-weights)): `W_s` sums each weight group
+  with members in the stage once, as the distinct blocks of those members (`memory.ts: stageWeightBlocks`,
+  `ir/loop.ts: weightGroups, weightGroupBlocks`): a repeat whose owner or an earlier repeat is on the same stage adds
+  only blocks they lack (a loop gate the owner does not run), a repeat whose group is not yet on the stage brings a
+  copy. `W_s = Σ_{groups g with members in s} Σ_{distinct blocks b of g's members in s} W_b + …`. The same rule
+  applies to the lookup-table bytes and the off-device tier bytes (`stageLookupTableBytes`, `stageTierBreakdown`).
+  `state_s` and `act_s` stay per application.
 
 ### Activation peak
 
@@ -3180,6 +3310,17 @@ Shortlist-model approximations (sub-percent unless noted):
 - Attention sinks, partial-RoPE dims (rope is costed over the RoPE dims the IR names: `qkRopeDim`, CSA `ropeDim`;
   GQA rope over the whole head), `swigluoai` costed as gated silu, the shared-expert sigmoid gate, the Inkling
   router's E+S rows and shared-expert sink, final-logit softcap, the embedding norm, ssmax / log-scaled q, LeRoPE.
+- Inkling-2 (`families/inkling2.ts`), omitted as negligible: the value norm (`use_value_norm_no_gamma`), log-scaled
+  q / relative states (`log_scaling_*`), the q and relative l2 clips, per-token attention sinks (`attn_sink_proj`,
+  1.3 M params in Mini), the final-logit softcap, the router bias, the embedding norm. Approximated: the global layers'
+  dynamic K/V convs (`k_sconv.weight_proj`, `h → kvHeads·K` per token) as static convs of the same taps and state;
+  one attention-residual mix per sublayer (global layers mix the q, k and v inputs separately, 3 queries) and its
+  params as `2·h` per mix (Inkling-2 learns one `h`-wide query: +h per mix, ~0.1 M in Mini); the message read of the
+  loop gates as a `residual_mix` per gate (the candidates' norm is shared in the model). The MLP softcaps are
+  modelled (`situ`). The MTP block drafter (`mtp_config`, a DSpark-style drafter: block_size 8 = k + 1 = 7 drafts,
+  per-layer context K/V projections, no `fc`, mixed local/global drafter layers; `mtp.safetensors`, outside the Hub
+  total) is excluded and not offered for speculative decoding; mapping it onto `BlockDraftSpec` `'dspark'` is a
+  possible follow-up. The vision tower is excluded (counted exactly for the param check).
 - Compressed / pooled keys: a query sees `p/r` keys, continuous (`< qLen/2` pairs over `floor(p/r)`); the
   compressor and its norm run on `T/r` entries per step, also continuous in decode (it pools once every r steps).
 - The indexer key GEMM runs on all T tokens even when its keys come from pooled latents (DeepSeek: 512×128).
@@ -3341,6 +3482,11 @@ to move**:
   ≈ 8× a RAM layer's on an RTX 5090 + 990 PRO). Validation rejects overlapping ranges, a rule without `layers` in a
   list of two or more, and `includeDraft` on more than one rule; the drafter's experts take the tier, f and h of the
   rule that sets it (`draftExpertPlacement`).
+- Rule ranges address layer APPLICATIONS (indices of `ModelSpec.layers`). With looped layers (§2 ["Looped layers
+  (shared weights)"](#looped-layers-shared-weights)) every application of a shared weight group must fall under the
+  same rule (or under none) as its owner, since the weights are one tensor in one place; validation rejects a rule
+  set that splits a group (`engine/validate.ts: sharedWeightPlacementErrors`). So each group's placement is resolved
+  per application and agrees for all of them, and the memory fit counts the group once per stage.
 - Compatibility: an old single-object input (other than `denseLayers`, now rejected) gives the same result as before **when it streams from one physical
   off-device tier, or uses both tiers only within the same stage**. The one exception is intended: a config whose
   stages stream from different tiers (e.g. pp 2 with tables in RAM on stage 0 and experts on the SSD on stage 1) now

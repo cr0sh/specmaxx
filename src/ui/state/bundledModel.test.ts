@@ -20,7 +20,7 @@ describe('bundled default model', () => {
 });
 
 describe('model shortlist', () => {
-  it("holds the user's models (Inkling 2 Small left out until its repo is on HF), the default among them, unique ids", () => {
+  it("holds the user's models, the default among them, unique ids", () => {
     expect(MODEL_SHORTLIST.map((m) => m.name)).toEqual([
       'Qwen3.8-Flash-Next',
       'Qwen3.8-27B',
@@ -32,12 +32,19 @@ describe('model shortlist', () => {
       'GLM-5.3',
       'Mistral Large 4',
       'Muse Spark',
+      'Inkling 2 Mini',
+      'Inkling 2 Small',
       'Minimax M3',
       'Nemotron 3.5 Lightning',
       'Nemotron 3.5 Super VL',
     ]);
-    expect(new Set(MODEL_SHORTLIST.map((m) => m.id)).size).toBe(13);
-    expect(MODEL_SHORTLIST.some((m) => m.id.startsWith('thinkingmachines/'))).toBe(false);
+    expect(new Set(MODEL_SHORTLIST.map((m) => m.id)).size).toBe(15);
+    expect(MODEL_SHORTLIST.map((m) => m.id)).toEqual(
+      expect.arrayContaining([
+        'thinkingmachines/Inkling-2-Mini',
+        'thinkingmachines/Inkling-2-small',
+      ]),
+    );
     expect(MODEL_SHORTLIST.some((m) => m.id === DEFAULT_MODEL_ID)).toBe(true);
   });
 });

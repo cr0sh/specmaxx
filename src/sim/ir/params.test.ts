@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { activeBlockParams, activeParamsPerToken, blockParams, countParams } from './params';
+import {
+  activeBlockParams,
+  activeParamsFirstPass,
+  activeParamsPerToken,
+  blockParams,
+  countParams,
+} from './params';
+import { TINY_LOOPED, tinyLooped } from '../models/referenceLooped';
 import {
   decoderLayer,
   decoderModel,
@@ -630,5 +637,29 @@ describe('builders: hyper-connections, n-gram, short conv, beforeHead', () => {
     expect(model.residualStreams).toBe(4);
     expect(model.layers[0].blocks.at(-1)?.kind).toBe('residual');
     expect(model.layers[1].blocks.at(-1)?.kind).toBe('hc_pre');
+  });
+});
+
+describe('looped layers (shared weights)', () => {
+  it('countParams counts each weight layer once: TINY_LOOPED = the 5 distinct layers', () => {
+    // per layer: attn h·(4+2·2)·32 + 4·32·h + 2·32 (q/k norm) = 49,216; 2 RMSNorms 256
+    // layer 0: + dense 3·128·256 = 98,304 -> 147,776
+    // layers 1..4: + MoE 8·3·128·64 + 8·128 = 197,632 -> 247,104 each
+    // outer: 2·1000·128 + 128 = 256,128. Total 147,776 + 4·247,104 + 256,128 = 1,392,320
+    expect(countParams(tinyLooped())).toBe(1_392_320);
+    expect(countParams(TINY_LOOPED)).toBe(1_392_320);
+  });
+
+  it('activeParamsPerToken counts every application; activeParamsFirstPass only the owners', () => {
+    const plain = tinyLooped();
+    const coreActive = [1, 2]
+      .flatMap((i) => plain.layers[i].blocks)
+      .reduce((sum, b) => sum + activeBlockParams(b), 0);
+    // MoE active: 2·3·128·64 + 1024 = 50,176; core layer = 49,472 + 50,176 = 99,648; core = 199,296
+    expect(coreActive).toBe(199_296);
+    // Formula: P_active,eff = P_active,1 + (P − 1)·P_active,core, P = 3
+    expect(activeParamsPerToken(TINY_LOOPED)).toBe(activeParamsPerToken(plain) + 2 * coreActive);
+    expect(activeParamsFirstPass(TINY_LOOPED)).toBe(activeParamsPerToken(plain));
+    expect(activeParamsFirstPass(plain)).toBe(activeParamsPerToken(plain));
   });
 });

@@ -7,6 +7,7 @@ import {
   defaultHostRamFor,
   hostPcieLink,
 } from '../../sim/hw/presets';
+import { distinctWeightLayers } from '../../sim/ir/loop';
 import { modelHasOffloadableKv, modelHasTopKKv } from '../../sim/lower/kvOffload';
 import {
   defaultScaleLayout,
@@ -291,6 +292,8 @@ export function OffloadSection(props: PanelProps) {
         ...HOST_RAM_OPTIONS,
       ];
   const layerCount = model.layers.length;
+  // Looped model: offload ranges keep each shared weight group together (deploymentInput.ts `sharedWeightBoundary`).
+  const looped = distinctWeightLayers(model) < layerCount;
   const issues = built.issues.filter((i) => i.field === 'offload');
   const experts = offload.experts;
   const hitRatio: HitRatioChoice = experts?.hitRatio ?? 'uniform';
@@ -342,6 +345,9 @@ export function OffloadSection(props: PanelProps) {
                 help={helpLines([
                   'Experts from this layer onward are offloaded.',
                   'Earlier layers keep their experts on the device.',
+                  ...(looped
+                    ? ['Looped layers count once per pass and move together with their repeats.']
+                    : []),
                 ])}
               />
               <NumberField

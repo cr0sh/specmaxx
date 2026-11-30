@@ -298,7 +298,8 @@ export interface ElementwiseOp {
    * Hyper-connections: `hc_collapse` (N streams → 1), `hc_expand` (1 → N, with or without stream mixing), `sinkhorn`
    * (per N×N matrix element); `ngram_gate` (n-gram value gated against the stream); `kv_pool` (softmax-weighted
    * pooling of tokens); `residual_mix` (Attention Residuals: a softmax-weighted mix of `candidates` residual vectors
-   * per output element, docs §5 "Attention Residuals").
+   * per output element, docs §5 "Attention Residuals"); `loop_gate_mix` (a looped model's message gate
+   * `(1 − tanh f)·x + tanh(g)·m`, docs §5 "Loop gates").
    * Speculative decoding (design doc §3.3–3.4): `kv_cache_write` (a write-only cache op: a block drafter's context
    * K/V cast into the KV format and stored, its bytes in `kvWriteBytes`); `candidate_score` (the DFlash 2 selector's
    * rank-r dot products, one multiply-add per element).
@@ -331,6 +332,7 @@ export interface ElementwiseOp {
     | 'residual_mix'
     | 'kv_cache_write'
     | 'candidate_score'
+    | 'loop_gate_mix'
     | 'copy';
   /** Output elements computed on this device. Unit: elements. */
   elems: number;

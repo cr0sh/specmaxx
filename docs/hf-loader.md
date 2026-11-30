@@ -66,18 +66,19 @@ Keys are tried in this order; the first one a family claims wins: top-level `arc
 `model_type`, `text_config.architectures[0]`, `text_config.model_type`. Architectures come first because they
 name the model class; model types second because text-only extractions often drop `architectures`.
 
-| Family (`families/…`)                                                          | `model_type`                                             | `architectures[0]`                                                      | Shortlist models                                                               |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `qwen` (`qwen.ts`)                                                             | `qwen3_5`, `qwen3_5_text`, `qwen4_exp`, `qwen4_exp_text` | `Qwen3_5ForConditionalGeneration`, `Qwen4ExpForConditionalGeneration`   | Qwen3.8-27B, Qwen3.8-Flash-Next                                                |
-| `deepseek_v41` (`deepseekV41.ts`)                                              | `deepseek_v41`, `deepseek_v41_text`                      | `DeepseekV41ForCausalLM`                                                | DeepSeek-V4.1-Flash (and `-1017`)                                              |
-| `deepseek_v4` (`deepseekV41.ts`, `deepseekV4Family`: same builder, V4 profile) | `deepseek_v4`                                            | `DeepseekV4ForCausalLM`                                                 | DeepSeek-V4-Flash-0731                                                         |
-| `glm5_next` (`glm5Next.ts`)                                                    | `glm5_next`, `glm5_next_text`                            | `Glm5NextForConditionalGeneration`                                      | GLM-5.3-Flash                                                                  |
-| `glm_moe_dsa` (`glmMoeDsa.ts`)                                                 | `glm_moe_dsa`                                            | `GlmMoeDsaForCausalLM`                                                  | GLM-5.3 (also GLM-5)                                                           |
-| `mistral_large4` (`mistralLarge4.ts`)                                          | `mistral_large4`, `mistral_large4_text`                  | `MistralLarge4ForConditionalGeneration`                                 | Mistral Large 4                                                                |
-| `inkling` (`inkling.ts`)                                                       | `inkling_mm_model`, `inkling_text`                       | `InklingForConditionalGeneration`                                       | Inkling-Small                                                                  |
-| `minimax` (`minimax.ts`)                                                       | `minimax_m3_vl`, `minimax_m3_vl_text`                    | `MiniMaxM3SparseForConditionalGeneration`, `MiniMaxM3SparseForCausalLM` | MiniMax-M3 (and M3.1-Flash)                                                    |
-| `nemotron_h` (`nemotronH.ts`)                                                  | `nemotron_h`, `nemotron_h_omni`                          | `NemotronHForCausalLM`, `NemotronH_Omni_Reasoning_V3`                   | Nemotron 3.5 Lightning, Nemotron 3.5 Super VL                                  |
-| `muse_spark` (`museSpark.ts`)                                                  | `muse_spark`, `muse_spark_text`                          | `MuseSparkForConditionalGeneration`                                     | Muse Spark (`meta-models/Muse-Spark-Open-816B-A42B`, read through `unsloth/…`) |
+| Family (`families/…`)                                                          | `model_type`                                                       | `architectures[0]`                                                         | Shortlist models                                                               |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------ | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `qwen` (`qwen.ts`)                                                             | `qwen3_5`, `qwen3_5_text`, `qwen4_exp`, `qwen4_exp_text`           | `Qwen3_5ForConditionalGeneration`, `Qwen4ExpForConditionalGeneration`      | Qwen3.8-27B, Qwen3.8-Flash-Next                                                |
+| `deepseek_v41` (`deepseekV41.ts`)                                              | `deepseek_v41`, `deepseek_v41_text`                                | `DeepseekV41ForCausalLM`                                                   | DeepSeek-V4.1-Flash (and `-1017`)                                              |
+| `deepseek_v4` (`deepseekV41.ts`, `deepseekV4Family`: same builder, V4 profile) | `deepseek_v4`                                                      | `DeepseekV4ForCausalLM`                                                    | DeepSeek-V4-Flash-0731                                                         |
+| `glm5_next` (`glm5Next.ts`)                                                    | `glm5_next`, `glm5_next_text`                                      | `Glm5NextForConditionalGeneration`                                         | GLM-5.3-Flash                                                                  |
+| `glm_moe_dsa` (`glmMoeDsa.ts`)                                                 | `glm_moe_dsa`                                                      | `GlmMoeDsaForCausalLM`                                                     | GLM-5.3 (also GLM-5)                                                           |
+| `mistral_large4` (`mistralLarge4.ts`)                                          | `mistral_large4`, `mistral_large4_text`                            | `MistralLarge4ForConditionalGeneration`                                    | Mistral Large 4                                                                |
+| `inkling` (`inkling.ts`)                                                       | `inkling_mm_model`, `inkling_text`                                 | `InklingForConditionalGeneration`                                          | Inkling-Small                                                                  |
+| `inkling2` (`inkling2.ts`; one builder, loop optional)                         | `inkling2`, `inkling2_loop`, `inkling2_text`, `inkling2_loop_text` | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` | Inkling-2-small, Inkling-2-Mini (looped)                                       |
+| `minimax` (`minimax.ts`)                                                       | `minimax_m3_vl`, `minimax_m3_vl_text`                              | `MiniMaxM3SparseForConditionalGeneration`, `MiniMaxM3SparseForCausalLM`    | MiniMax-M3 (and M3.1-Flash)                                                    |
+| `nemotron_h` (`nemotronH.ts`)                                                  | `nemotron_h`, `nemotron_h_omni`                                    | `NemotronHForCausalLM`, `NemotronH_Omni_Reasoning_V3`                      | Nemotron 3.5 Lightning, Nemotron 3.5 Super VL                                  |
+| `muse_spark` (`museSpark.ts`)                                                  | `muse_spark`, `muse_spark_text`                                    | `MuseSparkForConditionalGeneration`                                        | Muse Spark (`meta-models/Muse-Spark-Open-816B-A42B`, read through `unsloth/…`) |
 
 The MLA/DSA families share their readers in `families/mlaCommon.ts` (MLA dims from `qk_nope_head_dim` /
 `qk_rope_head_dim` / `v_head_dim` — never `head_dim` or `num_key_value_heads`, which are traps in GLM and Mistral
@@ -128,6 +129,7 @@ The SSM state format comes from `mamba_ssm_cache_dtype` (fp32; the model card se
 
 `deriveQuantDefaults` reads the repo's quantization metadata and returns a `QuantConfig` plus a scheme label, its
 source and notes. The defaults are plain data; the UI may override any of them. Source, first found wins:
+an Inkling-2 `hf_quant_config.json` (`quant_method: "inkling2"`, below),
 `params.json` `quantization_config` (Mistral consolidated exports), config.json `quantization_config` (top level,
 else `text_config` / `llm_config`, dispatched on `quant_method`: `fp8`, `modelopt`, `modelopt_mixed`, `compressed-tensors`, `quark`, `gptq`, `awq`,
 `auto-round`, `bitsandbytes`, `exl3`; a `bits` + `group_size` object without `quant_method` is MLX), `hf_quant_config.json`,
@@ -146,6 +148,13 @@ finally the model's `torch_dtype` / `dtype` (unquantized).
   one sublayer per layer from `layers_block_type`. Super-VL gives FP8 W8A8 Mamba in/out projections, attention
   and LM head, NVFP4 W4A4 routed and shared experts, BF16 latent projections (`moe_latent`), router and
   embeddings, and an fp8 KV cache.
+- **Inkling-2 parameter groups.** `hf_quant_config.json` with `quant_method: "inkling2"` (`quant/inkling2.ts`) lists
+  every tensor in a group (`compute_dtype` float32 / bfloat16 casts, nvfp4 W4A4, mxfp8 W8A8); it wins over the same
+  repos' terse config.json `{modelopt, NVFP4}` block, which would make attention NVFP4 too (SGLang does the same).
+  Probes use the `inkling2` naming (`model.llm.` plus `attn.gate_attn` and the loop gates `controllers.*`). Result:
+  attention, router, loop gates, embedding, unembedding BF16; experts NVFP4 W4A4 with the last 4 (Mini) / 8 (Small)
+  layers MXFP8 W8A8. The reading is `perLayer`, so `assemble.ts` keeps the minority layers as
+  `QuantConfig.layerModules` (by checkpoint layer id) instead of the class majority; bf16 KV.
 - **Scale overheads.** MX and NV formats carry their block scale in the dtype; every other scale or zero point is
   amortized into `extraBitsPerElem` (block scale `s/(r·c)`, group scale `(s + z)/g`). The full table of schemes,
   overheads and readers is in docs/simulation-model.md §2 "Quant overheads".
@@ -188,25 +197,37 @@ Parameters are the IR's (`countParams`, text model incl. n-gram tables, MTP and 
 incl. embedding and head (`activeParamsPerToken`); the param check compares against `safetensors.total` with the
 excluded estimates added.
 
-| Shortlist name                    | HF ID                                                                    | Family           | IR total / active                                           | Param check                               | Native format                                        |
-| --------------------------------- | ------------------------------------------------------------------------ | ---------------- | ----------------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------- |
-| Qwen3.8-27B                       | `Qwen/Qwen3.8-27B`                                                       | `qwen`           | 26.90B / 26.90B                                             | ok                                        | BF16                                                 |
-| Qwen3.8-Flash-Next                | `Qwen/Qwen3.8-Flash-Next`                                                | `qwen`           | 176.94B / 7.31B                                             | ok                                        | BF16                                                 |
-| DeepSeek-V4.1-Flash               | `deepseek-ai/DeepSeek-V4.1-Flash` (`-1017` identical)                    | `deepseek_v41`   | 748.49B / 16.79B                                            | ok                                        | FP8 32×32 ue8m0, experts FP4                         |
-| DeepSeek-V4-Flash-0731            | `deepseek-ai/DeepSeek-V4-Flash-0731`                                     | `deepseek_v4`    | 284.33B (304.18B incl. MTP) / 13.27B active excl. embedding | ok                                        | FP8 128×128 ue8m0, experts FP4                       |
-| GLM-5.3 Flash                     | `zai-org/GLM-5.3-Flash` (`-BF16` twin)                                   | `glm5_next`      | 313.33B / 17.38B                                            | ok                                        | FP8 128×128                                          |
-| GLM-5.3                           | `zai-org/GLM-5.3` (`-BF16` twin)                                         | `glm_moe_dsa`    | 743.38B / 41.25B                                            | ok                                        | FP8 128×128                                          |
-| Mistral Large 4                   | `mistralai/Mistral-Large-4-1T-A52B`                                      | `mistral_large4` | 1049.36B / 52.34B                                           | unavailable (no safetensors totals)       | FP8 128×128                                          |
-| Inkling 2 Small (stand-in, below) | `thinkingmachines/Inkling-Small`                                         | `inkling`        | 263.65B / 12.00B                                            | ok                                        | BF16                                                 |
-| MiniMax M3                        | `MiniMaxAI/MiniMax-M3` (`M3.1-Flash` same text dims)                     | `minimax`        | 426.17B / 25.96B                                            | ok                                        | BF16                                                 |
-| Nemotron 3.5 Lightning            | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`                      | `nemotron_h`     | 31.58B / 3.58B                                              | ok (against the per-dtype sum, §5; −9e-8) | BF16                                                 |
-| Nemotron 3.5 Super VL             | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`                    | `nemotron_h`     | 120.67B / 12.77B                                            | packed (U8 words)                         | FP8 Mamba/attention/head, NVFP4 experts, BF16 latent |
-| Muse Spark                        | `meta-models/Muse-Spark-Open-816B-A42B` (fixture: the `unsloth/` mirror) | `muse_spark`     | 819.99B / 46.09B                                            | ok                                        | BF16 (router F32)                                    |
+| Shortlist name          | HF ID                                                                    | Family           | IR total / active                                           | Param check                               | Native format                                        |
+| ----------------------- | ------------------------------------------------------------------------ | ---------------- | ----------------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------- |
+| Qwen3.8-27B             | `Qwen/Qwen3.8-27B`                                                       | `qwen`           | 26.90B / 26.90B                                             | ok                                        | BF16                                                 |
+| Qwen3.8-Flash-Next      | `Qwen/Qwen3.8-Flash-Next`                                                | `qwen`           | 176.94B / 7.31B                                             | ok                                        | BF16                                                 |
+| DeepSeek-V4.1-Flash     | `deepseek-ai/DeepSeek-V4.1-Flash` (`-1017` identical)                    | `deepseek_v41`   | 748.49B / 16.79B                                            | ok                                        | FP8 32×32 ue8m0, experts FP4                         |
+| DeepSeek-V4-Flash-0731  | `deepseek-ai/DeepSeek-V4-Flash-0731`                                     | `deepseek_v4`    | 284.33B (304.18B incl. MTP) / 13.27B active excl. embedding | ok                                        | FP8 128×128 ue8m0, experts FP4                       |
+| GLM-5.3 Flash           | `zai-org/GLM-5.3-Flash` (`-BF16` twin)                                   | `glm5_next`      | 313.33B / 17.38B                                            | ok                                        | FP8 128×128                                          |
+| GLM-5.3                 | `zai-org/GLM-5.3` (`-BF16` twin)                                         | `glm_moe_dsa`    | 743.38B / 41.25B                                            | ok                                        | FP8 128×128                                          |
+| Mistral Large 4         | `mistralai/Mistral-Large-4-1T-A52B`                                      | `mistral_large4` | 1049.36B / 52.34B                                           | unavailable (no safetensors totals)       | FP8 128×128                                          |
+| Inkling 2 Mini (looped) | `thinkingmachines/Inkling-2-Mini`                                        | `inkling2`       | 26.07B / 5.35B effective (3 passes)                         | ok                                        | BF16, experts NVFP4 / MXFP8 (below)                  |
+| Inkling 2 Small         | `thinkingmachines/Inkling-2-small`                                       | `inkling2`       | 593.71B / 18.87B                                            | ok                                        | BF16, experts NVFP4 / MXFP8 (below)                  |
+| MiniMax M3              | `MiniMaxAI/MiniMax-M3` (`M3.1-Flash` same text dims)                     | `minimax`        | 426.17B / 25.96B                                            | ok                                        | BF16                                                 |
+| Nemotron 3.5 Lightning  | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`                      | `nemotron_h`     | 31.58B / 3.58B                                              | ok (against the per-dtype sum, §5; −9e-8) | BF16                                                 |
+| Nemotron 3.5 Super VL   | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`                    | `nemotron_h`     | 120.67B / 12.77B                                            | packed (U8 words)                         | FP8 Mamba/attention/head, NVFP4 experts, BF16 latent |
+| Muse Spark              | `meta-models/Muse-Spark-Open-816B-A42B` (fixture: the `unsloth/` mirror) | `muse_spark`     | 819.99B / 46.09B                                            | ok                                        | BF16 (router F32)                                    |
 
-**Inkling 2 Small.** No repo of that name exists. Thinking Machines publishes only `thinkingmachines/Inkling` and
-`thinkingmachines/Inkling-Small`; `NarsAI/Inkling-2` is a byte-identical re-upload of the big Inkling. The loader is
-tested on `thinkingmachines/Inkling-Small` as the closest match; any repo with the same `model_type` maps the same
-way.
+**Inkling 2.** Both repos are mapped by `inkling2` (below). The model panel shows Mini's 48 layer applications with
+its 24 distinct weight layers, and the offload "From layer" and split points move to layer boundaries that keep each
+looped layer with its repeats (`sharedWeightBoundary` in `src/ui/state/deploymentInput.ts`).
+
+| HF ID                              | Family     | IR total / active                                         | Param check  | Native format                                              |
+| ---------------------------------- | ---------- | --------------------------------------------------------- | ------------ | ---------------------------------------------------------- |
+| `thinkingmachines/Inkling-2-Mini`  | `inkling2` | 26.07B / 5.35B effective (3 passes), 3.11B one pass       | ok (−0.01%)  | BF16, experts NVFP4 W4A4 (layers 0–19), MXFP8 W8A8 (20–23) |
+| `thinkingmachines/Inkling-2-small` | `inkling2` | 593.71B / 18.87B (17.02B excl. embedding and unembedding) | ok (−0.002%) | BF16, experts NVFP4 W4A4 (layers 0–39), MXFP8 W8A8 (40–47) |
+
+The param check adds the vision tower (counted exactly from `vision_config`: 318.3 M / 327.7 M); the MTP drafter
+is in `mtp.safetensors`, which the Hub total leaves out, so it is excluded with no estimate. Card check: Mini
+"26.4B" = text + vision (26.39B); "5.4B with 3 passes" = the effective active count (5.35B, −1%); Small "17B
+active" = active without embedding and unembedding (17.02B). Mini's card "3.4B active" fits no single convention
+with the other two: one pass incl. embedding and unembedding is 3.11B (+ vision 3.43B); the loop gates (28.4 M) are
+not run in pass 1 and not counted there. Each extra pass adds 1.12B (card: "about 1.0B").
 
 **Feature matrix** (from the fetched configs, reference code and safetensors headers):
 
@@ -268,6 +289,7 @@ position each) and absent for heads trained for several positions (Qwen3.5+/3.8 
 | `qwen`                     | `mtp_num_hidden_layers`                                                                                                | MTP, the target's full-attention layer shape                                                    | any (multi-step) |
 | `glm_moe_dsa`, `glm5_next` | `num_nextn_predict_layers`                                                                                             | MTP                                                                                             | module count     |
 | `inkling`                  | `mtp_config.num_nextn_predict_layers` (dense MLPs; `local_layer_ids` windowed)                                         | MTP                                                                                             | module count     |
+| `inkling2`                 | `mtp_config` (`block_size` 8, `markov_rank`, `target_layer_ids` over layer applications)                               | none: a DSpark-style block drafter in `mtp.safetensors`; mapping to `'dspark'` is a follow-up   | —                |
 | `deepseek_v41`             | `num_nextn_predict_layers` + `dspark_*`                                                                                | DSpark block drafter (below), the `mtp.*` stages as `moeLayers`                                 | —                |
 | `deepseek_v4`              | max(`num_nextn_predict_layers`, `len(compress_ratios)` − `num_hidden_layers`) + `dspark_*` (V4-Flash-0731: 1 vs 3 → 3) | DSpark block drafter, as V4.1 (main MoE 256 / top-6 in the stages)                              | —                |
 | `mistral_large4`           | `params.json` `mtp`                                                                                                    | none: deferred (`params.json` lacks the drafter's head counts and dims; its head type is `rnn`) | —                |

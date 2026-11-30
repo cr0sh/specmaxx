@@ -6,8 +6,9 @@
  * sliding-window layers. Lowering (`src/sim/lower/`) turns blocks into per-device ops for a given workload and
  * parallelism. All dimensions are LOGICAL (unsharded) sizes. See docs/simulation-model.md §2.
  *
- * Cross-layer references (`kvCacheFromLayer`, a `'reuse'` sparse selection, `IndexerSpec.ownsKeys: false`) name
- * an EARLIER layer by its index in `ModelSpec.layers`; `modelSpecErrors` (ir/validateModel.ts) checks them.
+ * Cross-layer references (`kvCacheFromLayer`, a `'reuse'` sparse selection, `IndexerSpec.ownsKeys: false`,
+ * `LayerSpec.weightsFromLayer`) name an EARLIER layer by its index in `ModelSpec.layers`; `modelSpecErrors`
+ * (ir/validateModel.ts) checks them.
  */
 
 import type { A2aFormat } from './a2aFormat';
@@ -23,7 +24,12 @@ export interface ModelSpec {
   vocab: number;
   /** True if the LM head reuses the embedding matrix (stored once). */
   tieEmbeddings: boolean;
-  /** Decoder layers in execution order (heterogeneous). */
+  /**
+   * Decoder layer APPLICATIONS in execution order (heterogeneous). A looped model (ir/loop.ts) lists every
+   * application of its core: Inkling-2-Mini's 24 weight layers with layers 6..17 run 3 times give 48 entries, the
+   * repeats re-using the first pass's weights through {@link LayerSpec.weightsFromLayer}. Every entry is lowered,
+   * pipeline-staged and keeps its own KV / conv state; only parameters and resident weights are counted per owner.
+   */
   layers: LayerSpec[];
   /**
    * Norm applied before the LM head. `'none'`: no final norm (Qwen4Exp, whose final hyper-connection collapse
@@ -116,12 +122,27 @@ export interface BlockDraftSpec {
   source: string;
 }
 
-/** One decoder layer: blocks in execution order (norms and residual adds are explicit blocks). */
+/** One decoder layer application: blocks in execution order (norms and residual adds are explicit blocks). */
 export interface LayerSpec {
-  /** Display name, e.g. `'layer.0'`. */
+  /** Display name, e.g. `'layer.0'`; a repeated loop application `'layer.6.pass1'` (ir/loop.ts). */
   name: string;
   /** Blocks in execution order. */
   blocks: BlockSpec[];
+  /**
+   * Index (into `ModelSpec.layers`) of an EARLIER layer whose WEIGHTS this layer re-uses: looped transformers run the
+   * core layers several times, and passes 2..P apply the weights of pass 1 (ir/loop.ts `layerApplications`). Always
+   * the ORIGINAL owner, which itself has no `weightsFromLayer` (no chains). The owner and the layers naming it form
+   * one weight group; blocks with the same key (name) are the same weights and must have the same shape, and this
+   * layer must have every weight-bearing block of the owner (`modelSpecErrors`). It may carry EXTRA blocks the owner
+   * does not run: group weights that only the repeats execute (Inkling-2's loop gate, shared by the passes but run
+   * from pass 2 on); they are counted once per group too. Absent = this layer owns its weights.
+   *
+   * The layer still runs in full: its ops (FLOPs, weight READS from memory, MoE routing and expert coverage), its
+   * KV / conv state and its activations are its own. Parameters (`countParams`) and resident weight bytes
+   * (engine/memory.ts, once per pipeline stage) count each weight group's distinct blocks once
+   * (ir/loop.ts `weightGroupBlocks`). See docs/simulation-model.md §2 "Looped layers (shared weights)".
+   */
+  weightsFromLayer?: number;
 }
 
 /** Any block of a layer. Dispatch with `switch (block.kind)`. */
@@ -138,7 +159,8 @@ export type BlockSpec =
   | HcPreBlock
   | HcPostBlock
   | NgramEmbeddingBlock
-  | ShortConvBlock;
+  | ShortConvBlock
+  | LoopGateBlock;
 
 /**
  * Activation function of a feed-forward block (`relu2`: squared ReLU, ungated only; `situ`: Kimi K3's tanh-bounded
@@ -674,6 +696,39 @@ export interface ShortConvBlock {
 }
 
 /**
+ * Loop message gates of a looped transformer (Inkling-2-Mini `controllers.*`, HF `Inkling2LoopMessageGate`; ir/loop.ts):
+ * in passes ≥ 2 of the core, a sublayer input x (h wide) is mixed with a "message" m from the previous pass,
+ *
+ *   z = W_down · [RMSNorm(x); RMSNorm(m)]          (2h → r)
+ *   out = (1 − tanh(W_forget · z)) ⊙ x + tanh(W_gain · z) ⊙ m      (W_forget, W_gain: r → h)
+ *
+ * with one weight set per gate (Inkling-2: G = 3 gates on the attention's q, k and v inputs, 1 on the MLP input;
+ * rank r = `loop_config.gate_rank` 64; the RMSNorms have no weights). The message of each gate is read from the
+ * previous pass's activations by one learned h-wide query over `messageCandidates` vectors (HF
+ * `Inkling2LoopMessageAttentionResidual`: the previous pass's middle block summary and its final hidden state, C = 2),
+ * the same softmax mix as a {@link ResidualMixBlock}. The weights belong to the core layer and are shared by all its
+ * passes, but pass 1 has no message and skips the gates, so the block sits only in the repeats (`weightsFromLayer`
+ * set) and its weights count once per weight group (`ir/loop.ts: weightGroupBlocks`). No cross-token state: the
+ * candidates are activations of the same forward step. See docs/simulation-model.md §5 "Loop gates".
+ */
+export interface LoopGateBlock {
+  kind: 'loop_gate';
+  /** Display name, e.g. `'mixer_loop_gate'`. */
+  name: string;
+  /** Residual width h (the gated input, the message and each gate's output). Unit: elements. */
+  dim: number;
+  /** Rank r of each gate's down projection `2h → r` and of its forget / gain projections `r → h`. Unit: elements. */
+  rank: number;
+  /** Gates G in this block, each with its own weights and its own message (Inkling-2: 3 before attention, 1 before the MLP). Count. */
+  gates: number;
+  /**
+   * Candidate vectors each gate's message read mixes per token (Inkling-2: 2, the previous pass's middle block
+   * summary and final hidden state); 0 = the messages are given and no read is costed. Count.
+   */
+  messageCandidates: number;
+}
+
+/**
  * Linear-layer module classes that quantized checkpoints treat differently (e.g. NVFP4 routed experts with FP8
  * attention and BF16 hyper-connections). Each linear GEMM belongs to exactly one class. Sub-classes fall back to
  * their parent when `QuantConfig.modules` does not list them ({@link WEIGHT_MODULE_FALLBACK}): `attention_kv_down`
@@ -713,7 +768,10 @@ export type WeightModule =
    * BF16; Kimi K3 stores `routed_expert_{down,up}_proj` BF16 next to MXFP4 experts.)
    */
   | 'moe_latent'
-  /** Hyper-connection projections; default `{ dtype: highPrecision }` (not `weights`), never structured-sparse. */
+  /**
+   * Residual-stream mixing projections: hyper-connections and loop gates ({@link LoopGateBlock}); default
+   * `{ dtype: highPrecision }` (not `weights`), never structured-sparse.
+   */
   | 'residual_mixer'
   /** n-gram / Engram projections (not the lookup table: see `QuantConfig.lookupTables`). */
   | 'ngram';
@@ -735,6 +793,21 @@ export interface ModuleQuant {
   gemmInput?: Dtype;
 }
 
+/**
+ * Module formats of a range of WEIGHT layers that differ from the model-wide ones ({@link QuantConfig.layerModules}):
+ * Inkling-2's experts are NVFP4 in its first layers and MXFP8 in its last ones (hf_quant_config.json).
+ */
+export interface LayerModuleQuant {
+  /**
+   * Weight layer ids `[from, to)`, zero-based, in checkpoint numbering (`num_hidden_layers`, the `layers.<i>.` of the
+   * tensor names). For a model without a loop the id is the index in `ModelSpec.layers`; in a looped model every
+   * application of a layer id shares that id's formats (ir/loop.ts `weightLayerIds`). Count.
+   */
+  layers: { from: number; to: number };
+  /** Formats of these layers' modules; each listed class replaces `QuantConfig.modules[class]` there. */
+  modules: Partial<Record<WeightModule, ModuleQuant>>;
+}
+
 /** Numeric formats of a deployment (weights, activations, caches). */
 export interface QuantConfig {
   /** Linear-layer weights (attention/mixer projections, MLP, experts) of every class not in `modules`. */
@@ -749,6 +822,12 @@ export interface QuantConfig {
    * tables are not modules (they have their own fields).
    */
   modules?: Partial<Record<WeightModule, ModuleQuant>>;
+  /**
+   * Per-layer module overrides, by weight layer id (see {@link LayerModuleQuant}); a later entry wins where two
+   * cover the same layer and class. Absent = every layer uses `modules` (lowering is then unchanged bit for bit).
+   * Resolved per layer application by `lower/lower.ts: layerContext`. See docs/simulation-model.md §5 "Module formats".
+   */
+  layerModules?: readonly LayerModuleQuant[];
   /** n-gram / Engram lookup tables; default: the `embeddings` format. */
   lookupTables?: TensorFormat;
   /** CSA global (compressed) KV cache; default `kvCache`. */

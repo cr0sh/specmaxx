@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { mapHfModel } from '../../sim/models/hf';
 import type { HfApiModelInfo } from '../../sim/models/hf/types';
 import { fixtureRepoFiles } from '../../sim/models/__fixtures__/fixtures.testutil';
+import { TINY_LOOPED } from '../../sim/models/referenceLooped';
+import { sharedWeightPlacementErrors, validateInput } from '../../sim/engine/validate';
 import flashApi from '../../sim/models/__fixtures__/Qwen__Qwen3.8-Flash-Next.api.json?raw';
 import flashConfig from '../../sim/models/__fixtures__/Qwen__Qwen3.8-Flash-Next.config.json?raw';
 import {
@@ -25,6 +27,7 @@ import {
 import {
   drafterSource,
   lookupTableParams,
+  sharedWeightBoundary,
   tableLayerIndices,
   tablesOffDeviceByDesign,
 } from './deploymentInput';
@@ -566,5 +569,93 @@ describe('lookup tables', () => {
     expect(tablesOffDeviceByDesign(flagged)).toBe(true);
     expect(tablesOffDeviceByDesign(BUNDLED_DEFAULT_MODEL.model)).toBe(false);
     expect(lookupTableParams(BUNDLED_DEFAULT_MODEL.model)).toBe(0);
+  });
+});
+
+describe('offload ranges on a looped model (shared weight groups)', () => {
+  // Inkling-2-Mini: weight layers 6..17 run 3 times, at indices 6..17, 18..29, 30..41 of 48 applications.
+  const id = 'thinkingmachines/Inkling-2-Mini';
+  const mapped = mapHfModel(fixtureRepoFiles(id, { dir: '' }));
+  if (mapped.kind !== 'ok') throw new Error(mapped.kind);
+  const MINI = loadedFromHf({ kind: 'hf', id }, mapped);
+  const L = MINI.model.layers.length;
+
+  it('sharedWeightBoundary keeps every group on one side; identity without a loop', () => {
+    expect(L).toBe(48);
+    // Valid boundaries: 0..6 and 42..48. Others go to the closer one, a tie to the lower.
+    expect(
+      [0, 3, 6, 7, 10, 24, 25, 40, 41, 42, 47, 48].map((b) => sharedWeightBoundary(MINI.model, b)),
+    ).toEqual([0, 3, 6, 6, 6, 6, 42, 42, 42, 42, 47, 48]);
+    // TINY_LOOPED (ids 0, 1, 2, 1, 2, 1, 2, 3, 4): valid boundaries 0, 1, 7, 8, 9.
+    expect([...Array(10).keys()].map((b) => sharedWeightBoundary(TINY_LOOPED, b))).toEqual([
+      0, 1, 1, 1, 1, 7, 7, 7, 8, 9,
+    ]);
+    for (let b = 0; b <= FLASH.model.layers.length; b++)
+      expect(sharedWeightBoundary(FLASH.model, b)).toBe(b);
+  });
+
+  const experts = (choice: NonNullable<OffloadChoice['experts']>) => {
+    const built = buildSimInput(
+      reduce(
+        { ...DEFAULT_STATE, model: { kind: 'hf', id } },
+        { type: 'setOffload', offload: { experts: choice } },
+      ),
+      MINI,
+    );
+    if (built.kind !== 'ok') throw new Error(JSON.stringify(built.issues));
+    const rules = built.input.deployment?.offload?.routedExperts;
+    const list = rules === undefined ? [] : Array.isArray(rules) ? rules : [rules];
+    // The engine accepts what the UI produces: no rule splits a shared weight group.
+    expect(sharedWeightPlacementErrors(MINI.model, list, 'experts')).toEqual([]);
+    expect(validateInput(built.input)).toEqual([]);
+    return {
+      layers: list.map((r) => [r.tier, r.layers?.from ?? 0, r.layers?.to ?? L]),
+      warnings: built.issues.filter((i) => i.field === 'offload').map((i) => i.message),
+    };
+  };
+
+  it('moves the first offloaded layer to a group boundary, with a warning', () => {
+    expect(experts({ tier: 'host_ram', fromLayer: 4 })).toEqual({
+      layers: [['host_ram', 4, 48]],
+      warnings: [],
+    });
+    expect(experts({ tier: 'host_ram', fromLayer: 10 })).toEqual({
+      layers: [['host_ram', 6, 48]],
+      warnings: [
+        'Looped layers share weights across passes, so offloaded layers start at 6, not 10.',
+      ],
+    });
+    expect(experts({ tier: 'nvme', fromLayer: 40 }).layers).toEqual([['nvme', 42, 48]]);
+  });
+
+  it('moves a host RAM / SSD split point to a group boundary', () => {
+    // From 0, 12 layers in host RAM: the split at 12 cuts the core and moves to 6.
+    expect(experts({ tier: 'split', split: { ramLayers: 12 } })).toEqual({
+      layers: [
+        ['host_ram', 0, 6],
+        ['nvme', 6, 48],
+      ],
+      warnings: [
+        'Looped layers share weights across passes, so the host RAM / SSD split is at layer 6.',
+      ],
+    });
+    // A split point already on a boundary stays, with no warning.
+    expect(experts({ tier: 'split', split: { ramLayers: 42 } })).toEqual({
+      layers: [
+        ['host_ram', 0, 42],
+        ['nvme', 42, 48],
+      ],
+      warnings: [],
+    });
+    // RAM at the end: SSD [0, 38) and RAM [38, 48) become [0, 42) and [42, 48).
+    expect(experts({ tier: 'split', split: { ramLayers: 10, ramEnd: 'last' } }).layers).toEqual([
+      ['nvme', 0, 42],
+      ['host_ram', 42, 48],
+    ]);
+    // A split point that moves onto the start leaves one tier.
+    expect(experts({ tier: 'split', fromLayer: 6, split: { ramLayers: 4 } })).toEqual({
+      layers: [['nvme', 6, 48]],
+      warnings: ['Looped layers share weights across passes, so every offloaded layer is on SSD.'],
+    });
   });
 });

@@ -3,10 +3,12 @@
  * into DP replicas, PP fits the layers, every block shards evenly over TP (heads, widths) and EP (MoE modes),
  * the parallelism fits the topology and its links, the effective device (after modifiers, or the base) and the
  * topology pass hardware validation (incl. positive rates), the modifiers are valid, and the engine and memory
- * capacity selections exist, and the model spec is structurally valid (`modelSpecErrors`: cross-layer references,
+ * capacity selections exist, and the model spec is structurally valid (`modelSpecErrors`: cross-layer references and
+ * shared loop weights,
  * KDA fields, residual-stream widths), the decode context-parallel degree fits TP and the model ({@link dcpErrors};
  * its per-block rules come from lowering, through {@link blockShardingErrors}), and the deployment knobs (offload
- * placement, speculative decoding) are consistent with the model and hardware ({@link deploymentErrors}).
+ * placement, speculative decoding) are consistent with the model and hardware ({@link deploymentErrors}; no weight
+ * placement rule may split a shared loop weight group, {@link sharedWeightPlacementErrors}).
  * See docs/simulation-model.md §5 (Parallelism) and §4 ("Device variants and modifiers"), design doc §2 and §3.
  */
 
@@ -20,9 +22,10 @@ import {
 import { applyDeviceModifiers, applyLinkModifiers } from '../hw/modifiers';
 import { deviceHostLink } from '../hw/presets/links';
 import { A2A_FORMATS, isA2aFormat } from '../ir/a2aFormat';
+import { distinctWeightLayers } from '../ir/loop';
 import type { ModelSpec } from '../ir/model';
 import { modelSpecErrors } from '../ir/validateModel';
-import { lowerBlock, type LoweringContext } from '../lower/lower';
+import { lowerBlock, stageLayerRange, type LoweringContext } from '../lower/lower';
 import {
   DCP_BLOCK_DRAFTER_ERROR,
   dcpDivideTpError,
@@ -283,6 +286,7 @@ export function validateInput(input: SimInput): string[] {
   errors.push(...dcpErrors(input));
   errors.push(...modelSpecErrors(model));
   errors.push(...blockShardingErrors(input));
+  errors.push(...layerModulesErrors(input));
 
   // Hardware: the EFFECTIVE device (after modifiers, or the base itself) is always validated: physical sanity,
   // rates used as divisors > 0, every number sourced. Then the engine and capacity selection.
@@ -388,6 +392,18 @@ export function validateInput(input: SimInput): string[] {
   return errors;
 }
 
+/**
+ * Errors of `quant.layerModules` (per-layer module formats): each range is a non-empty integer range of WEIGHT layer
+ * ids inside `[0, n)`, n = the layers that own their weights (`ir/loop.ts: distinctWeightLayers`; the layer count of a
+ * model without a loop). See docs/simulation-model.md §5 "Module formats".
+ */
+export function layerModulesErrors(input: Pick<SimInput, 'model' | 'quant'>): string[] {
+  const n = distinctWeightLayers(input.model);
+  return (input.quant.layerModules ?? []).flatMap((o, j) =>
+    layerRangeErrors(o.layers, n, `quant.layerModules[${j}].layers`),
+  );
+}
+
 /** Errors of a `[from, to)` layer range: integers, non-empty, inside `[0, L)`. */
 function layerRangeErrors(range: LayerRange, layerCount: number, label: string): string[] {
   const { from, to } = range;
@@ -397,6 +413,77 @@ function layerRangeErrors(range: LayerRange, layerCount: number, label: string):
     return [`${label} [${from}, ${to}) must be a non-empty range inside [0, ${layerCount})`];
   }
   return [];
+}
+
+/**
+ * Errors for placement rules of one group that split a shared loop weight group (docs/simulation-model.md §12
+ * "Placement", §2 "Looped layers (shared weights)"): every layer with `weightsFromLayer` must fall under the same rule
+ * as its owner (both under none counts as the same), since the weights are one tensor in one place. Rule ranges
+ * address layer APPLICATIONS (indices of `ModelSpec.layers`); a rule without `layers` covers all of them. One message
+ * per weight group: `<label>: layers <owner> and <i> share weights (looped layers) but fall under different placement
+ * rules`.
+ */
+export function sharedWeightPlacementErrors(
+  model: ModelSpec,
+  rules: readonly { layers?: LayerRange }[],
+  label: string,
+): string[] {
+  if (rules.length === 0) return [];
+  const ruleOf = (i: number): number =>
+    rules.findIndex((r) => r.layers === undefined || (i >= r.layers.from && i < r.layers.to));
+  const reported = new Set<number>();
+  const errors: string[] = [];
+  model.layers.forEach((layer, i) => {
+    const owner = layer.weightsFromLayer;
+    if (owner === undefined || reported.has(owner) || ruleOf(owner) === ruleOf(i)) return;
+    reported.add(owner);
+    errors.push(
+      `${label}: layers ${owner} and ${i} share weights (looped layers) but fall under different placement rules; ` +
+        'place every application of a shared layer alike',
+    );
+  });
+  return errors;
+}
+
+/**
+ * Warnings for shared loop weight groups whose layers sit on more than one pipeline stage: each such stage stores its
+ * own copy of the weights (counted in its memory), as a pipeline stage cannot read another stage's memory. Owners with
+ * consecutive indices and the same set of stages share one warning (Inkling-2-Mini at pp 2: one note for layers
+ * 6–17, not 12): `layers 6–17's shared (looped) weights are used on pipeline stages 0, 1; each stage holds its own
+ * copy`. See docs/simulation-model.md §2 "Looped layers (shared weights)".
+ */
+export function sharedWeightStageWarnings(model: ModelSpec, pp: number): string[] {
+  if (pp <= 1) return [];
+  const L = model.layers.length;
+  const stageOf = (i: number): number => {
+    for (let s = 0; s < pp; s++) {
+      const [start, end] = stageLayerRange(L, pp, s);
+      if (i >= start && i < end) return s;
+    }
+    return -1;
+  };
+  const stagesByOwner = new Map<number, Set<number>>();
+  model.layers.forEach((layer, i) => {
+    const owner = layer.weightsFromLayer;
+    if (owner === undefined) return;
+    const stages = stagesByOwner.get(owner) ?? new Set([stageOf(owner)]);
+    stages.add(stageOf(i));
+    stagesByOwner.set(owner, stages);
+  });
+  // Runs of consecutive owners with the same stage set, in owner order.
+  const runs: { from: number; to: number; stages: string }[] = [];
+  for (const [owner, set] of [...stagesByOwner].sort(([a], [b]) => a - b)) {
+    if (set.size < 2) continue;
+    const stages = [...set].sort((a, b) => a - b).join(', ');
+    const last = runs.at(-1);
+    if (last !== undefined && last.to === owner - 1 && last.stages === stages) last.to = owner;
+    else runs.push({ from: owner, to: owner, stages });
+  }
+  return runs.map(
+    ({ from, to, stages }) =>
+      `${from === to ? `layer ${from}` : `layers ${from}–${to}`}'s shared (looped) weights are used on pipeline ` +
+      `stages ${stages}; each stage holds its own copy`,
+  );
 }
 
 /**
@@ -601,6 +688,7 @@ export function deploymentErrors(input: SimInput): string[] {
       }
     });
     errors.push(...overlapErrors(experts, 'deployment.offload.routedExperts'));
+    errors.push(...sharedWeightPlacementErrors(model, experts, 'deployment.offload.routedExperts'));
     const drafting = experts.flatMap((rule, i) => (rule.includeDraft === true ? [i] : []));
     if (drafting.length > 1) {
       errors.push(
@@ -668,6 +756,7 @@ export function deploymentErrors(input: SimInput): string[] {
       }
     });
     errors.push(...overlapErrors(tables, tablePrefix));
+    errors.push(...sharedWeightPlacementErrors(model, tables, tablePrefix));
     // Token embedding (docs/simulation-model.md §12 "Token embedding off-device"): a tied table is also the LM head's
     // GEMM weight, read whole every step, so it must stay on the device; a duplicate copy is not modelled.
     const embeddingTier: unknown = offload.embeddings?.tier;

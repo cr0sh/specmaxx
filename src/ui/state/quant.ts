@@ -89,7 +89,8 @@ export function hasQuantOverride(o: QuantOverrides): boolean {
 
 /**
  * The model's default formats with the user's overrides applied. Rules:
- * - **Weights W**: `weights = { dtype: W }` (no group-quant overhead) and `modules` is dropped, so every linear
+ * - **Weights W**: `weights = { dtype: W }` (no group-quant overhead) and `modules` and the per-layer `layerModules`
+ *   are dropped, so every linear
  *   module (attention, MLP, experts, indexer, linear attention, n-gram projections) uses W; `residual_mixer`
  *   falls back to `highPrecision` as usual. Embeddings and the LM head keep their defaults.
  *   Per-module `gemmInput`s go with `modules`, so GEMM inputs follow `activations`.
@@ -110,8 +111,9 @@ export function applyQuantOverride(
 ): QuantConfig {
   let q: QuantConfig = { ...defaults };
   if (o.weights !== undefined) {
-    const { modules: _modules, ...rest } = q;
+    const { modules: _modules, layerModules: _layerModules, ...rest } = q;
     void _modules;
+    void _layerModules;
     if (o.weights === 'exl3') {
       const { bpw, headBpw } = effectiveBpw(o, exl3);
       q = { ...rest, weights: exl3Format(bpw), lmHead: exl3Format(headBpw), activations: 'fp16' };
@@ -185,10 +187,23 @@ export function resolvedDefault(
     for (const [mod, m] of Object.entries(q.modules ?? {})) {
       if (mod !== 'residual_mixer') parts.push({ name: formatName(m.weights), where: mod });
     }
+    // Per-layer formats (Inkling-2: MXFP8 experts in the last layers), named with their weight layer ids [from, to).
+    for (const o of q.layerModules ?? []) {
+      for (const [mod, m] of Object.entries(o.modules)) {
+        const where = `${mod} (layers ${o.layers.from}–${o.layers.to - 1})`;
+        if (mod !== 'residual_mixer') parts.push({ name: formatName(m.weights), where });
+      }
+    }
   } else if (field === 'activations') {
     parts.push({ name: q.activations, where: 'other activations' });
     for (const [mod, m] of Object.entries(q.modules ?? {})) {
       if (m.gemmInput !== undefined) parts.push({ name: m.gemmInput, where: `${mod} GEMM input` });
+    }
+    for (const o of q.layerModules ?? []) {
+      for (const [mod, m] of Object.entries(o.modules)) {
+        const where = `${mod} (layers ${o.layers.from}–${o.layers.to - 1}) GEMM input`;
+        if (m.gemmInput !== undefined) parts.push({ name: m.gemmInput, where });
+      }
     }
   } else if (field === 'lookupTables') {
     // Mirrors the engine: `lookupTableFormat` = quant.lookupTables, else the embeddings format (high precision, bf16).

@@ -24,6 +24,8 @@ const EXPECTED: Record<string, string> = {
   'zai-org/GLM-5.3-BF16': 'glm_moe_dsa',
   'mistralai/Mistral-Large-4-1T-A52B': 'mistral_large4',
   'thinkingmachines/Inkling-Small': 'inkling',
+  'thinkingmachines/Inkling-2-Mini': 'inkling2',
+  'thinkingmachines/Inkling-2-small': 'inkling2',
   'MiniMaxAI/MiniMax-M3': 'minimax',
   'MiniMaxAI/MiniMax-M3.1-Flash': 'minimax',
   'nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16': 'nemotron_h',

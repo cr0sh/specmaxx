@@ -1,8 +1,8 @@
 /**
  * Structural validation of a model spec, independent of workload, quantization and parallelism: the cross-layer
- * references (shared KV caches, reused top-k, shared indexer keys) point to compatible EARLIER layers, the KDA
- * fields are consistent, and the hyper-connection and n-gram widths agree with the model's residual streams.
- * Pure; the engine's input validation calls it. See docs/simulation-model.md §2 "Model IR".
+ * references (shared KV caches, reused top-k, shared indexer keys, shared loop weights) point to compatible EARLIER
+ * layers, the KDA fields are consistent, and the hyper-connection and n-gram widths agree with the model's residual
+ * streams. Pure; the engine's input validation calls it. See docs/simulation-model.md §2 "Model IR".
  */
 
 import type {
@@ -13,6 +13,7 @@ import type {
   ModelSpec,
   SparseSelection,
 } from './model';
+import { blockKeys } from './loop';
 
 /** The attention block of a layer that can share caches or selections (gqa, mla, csa), if any. */
 type AttentionBlock = Extract<
@@ -198,6 +199,21 @@ function blockErrors(model: ModelSpec, i: number, block: BlockSpec): string[] {
         return [`${at}: latentNorm and expertOutputNorm cannot both be set`];
       }
       return [];
+    case 'loop_gate': {
+      const errors: string[] = [];
+      if (block.dim !== model.hidden)
+        errors.push(`${at}: dim ${block.dim} must equal hidden ${model.hidden}`);
+      for (const [field, value] of [
+        ['rank', block.rank],
+        ['gates', block.gates],
+      ] as const) {
+        if (!(Number.isInteger(value) && value > 0))
+          errors.push(`${at}: ${field} ${value} must be a positive integer`);
+      }
+      if (!(Number.isInteger(block.messageCandidates) && block.messageCandidates >= 0))
+        errors.push(`${at}: messageCandidates ${block.messageCandidates} must be an integer ≥ 0`);
+      return errors;
+    }
     default:
       return [];
   }
@@ -216,6 +232,75 @@ function activationErrors(i: number, block: BlockSpec): string[] {
 }
 
 /**
+ * The configuration of each block of a layer, by block key (`ir/loop.ts: blockKeys`): the block as JSON without its
+ * `name`, without `residual_mix.candidates` (not weights), and with any `kvCacheFromLayer` index reduced to its
+ * presence (a repeat reads the same kind of source at another index). Two blocks with the same fingerprint have the
+ * same weights' shapes and run the same computation.
+ */
+function blockFingerprints(layer: LayerSpec): Map<string, { kind: string; fingerprint: string }> {
+  const out = new Map<string, { kind: string; fingerprint: string }>();
+  const keys = blockKeys(layer);
+  layer.blocks.forEach((b, j) => {
+    const fingerprint = JSON.stringify(b, (key, value: unknown) => {
+      if (key === 'name' || key === 'candidates') return undefined;
+      if (key === 'kvCacheFromLayer') return true;
+      return value;
+    });
+    out.set(keys[j], { kind: b.kind, fingerprint });
+  });
+  return out;
+}
+
+/**
+ * Errors of a `weightsFromLayer` reference of layer i: an integer index of an EARLIER layer that owns its weights (no
+ * chains); every block of the owner is in layer i under the same key with the same configuration
+ * ({@link blockFingerprints}); and a block of layer i whose key an earlier repeat of the group also has must match
+ * it. Layer i may carry extra blocks: group weights only the repeats run (a loop gate, counted once per group by
+ * `countParams`).
+ */
+function sharedWeightErrors(model: ModelSpec, i: number, src: number): string[] {
+  const at = `layer ${i}: weightsFromLayer ${src}`;
+  if (!Number.isInteger(src) || src < 0 || src >= i)
+    return [`${at} must be an earlier layer index`];
+  const owner = model.layers[src];
+  if (owner.weightsFromLayer !== undefined) {
+    return [
+      `${at} does not own its weights (it uses layer ${owner.weightsFromLayer}'s): point at the owner`,
+    ];
+  }
+  const mine = blockFingerprints(model.layers[i]);
+  const ownerBlocks = blockFingerprints(owner);
+  const errors: string[] = [];
+  for (const [key, theirs] of ownerBlocks) {
+    const other = mine.get(key);
+    if (other === undefined)
+      errors.push(`${at}: the owner's ${theirs.kind} block ${key} is missing`);
+    else if (other.fingerprint !== theirs.fingerprint)
+      errors.push(`${at}: ${other.kind} block ${key} differs from the owner's ${theirs.kind}`);
+  }
+  // Extra blocks of this repeat: equal to the same block of an earlier repeat of the group, if any.
+  for (let j = src + 1; j < i; j++) {
+    if (model.layers[j].weightsFromLayer !== src) continue;
+    for (const [key, theirs] of blockFingerprints(model.layers[j])) {
+      const other = mine.get(key);
+      if (!ownerBlocks.has(key) && other !== undefined && other.fingerprint !== theirs.fingerprint)
+        errors.push(`${at}: ${other.kind} block ${key} differs from layer ${j}'s`);
+    }
+  }
+  return errors;
+}
+
+/** Errors of draft layers (MTP modules, a block drafter's `moeLayers`) that set `weightsFromLayer`: not supported. */
+function draftSharedWeightErrors(model: ModelSpec): string[] {
+  const draft = model.draft;
+  if (draft === undefined) return [];
+  const layers = draft.kind === 'mtp' ? draft.layers : (draft.moeLayers ?? []);
+  return layers
+    .filter((l) => l.weightsFromLayer !== undefined)
+    .map((l) => `draft ${l.name}: weightsFromLayer is only supported on target layers`);
+}
+
+/**
  * Structural errors of a model spec (empty = valid):
  * - `kvCacheFromLayer` (mla, csa global) points to an EARLIER layer that owns a compatible cache (same kind; mla:
  *   same rkv and dr; csa: same compress ratio and headDim);
@@ -227,7 +312,11 @@ function activationErrors(i: number, block: BlockSpec): string[] {
  * - every `hc_pre` / `hc_post` has `residualStreams` streams of width `hidden`, and every n-gram block writes
  *   `residualStreams · hidden` elements;
  * - a linear-attention `chunkTokens`, when set, is a positive integer, and a `relu2` activation is ungated;
- * - a MoE `latentDim`, when set, is a positive integer; `latentNorm` needs `latentDim` and excludes `expertOutputNorm`.
+ * - a MoE `latentDim`, when set, is a positive integer; `latentNorm` needs `latentDim` and excludes `expertOutputNorm`;
+ * - `weightsFromLayer` points to an EARLIER layer that owns its weights (no chains); the layer has every block of
+ *   its owner under the same key with the same configuration (name, `residual_mix` candidates and cross-layer indices
+ *   aside), and its extra blocks match the same blocks of earlier repeats; draft layers do not set it;
+ * - a `loop_gate` has `dim` = hidden, positive integer `rank` and `gates`, and an integer `messageCandidates` ≥ 0.
  * Messages name the layer index.
  */
 export function modelSpecErrors(model: ModelSpec): string[] {
@@ -235,6 +324,8 @@ export function modelSpecErrors(model: ModelSpec): string[] {
   model.layers.forEach((layer, i) => {
     for (const block of layer.blocks)
       errors.push(...blockErrors(model, i, block), ...activationErrors(i, block));
+    if (layer.weightsFromLayer !== undefined)
+      errors.push(...sharedWeightErrors(model, i, layer.weightsFromLayer));
     const attn = attentionOf(layer);
     if (attn === undefined) return;
     if (attn.kind === 'mla_attention' && attn.kvCacheFromLayer !== undefined) {
@@ -248,6 +339,7 @@ export function modelSpecErrors(model: ModelSpec): string[] {
     const sel = selectionOf(attn);
     if (sel !== undefined) errors.push(...selectionErrors(model, i, attn, sel));
   });
+  errors.push(...draftSharedWeightErrors(model));
   return errors;
 }
 

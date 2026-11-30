@@ -31,9 +31,8 @@ export const MODEL_SHORTLIST: ShortlistModel[] = [
   // Gated: without a token, its config and metadata come from the ungated mirror in `src/hf/mirrors.ts` (the
   // fixture is stored under the mirror's id).
   { id: 'meta-models/Muse-Spark-Open-816B-A42B', name: 'Muse Spark' },
-  // "Inkling 2 Small" is left out until its weights are on HF: its model card gives 594B total / 17B active
-  // (48 layers, 8 of 384 experts), while `thinkingmachines/Inkling-Small` is a different, 276B / 12B model.
-  // Add it here once the matching repo is published.
+  { id: 'thinkingmachines/Inkling-2-Mini', name: 'Inkling 2 Mini' },
+  { id: 'thinkingmachines/Inkling-2-small', name: 'Inkling 2 Small' },
   { id: 'MiniMaxAI/MiniMax-M3', name: 'Minimax M3' },
   { id: 'nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16', name: 'Nemotron 3.5 Lightning' },
   { id: 'nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4', name: 'Nemotron 3.5 Super VL' },

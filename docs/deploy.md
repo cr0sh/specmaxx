@@ -44,8 +44,8 @@ document (`.htm`) in `dist/assets/` and checks raw **and gzip** limits independe
 
 | Group                                               |  Raw | Gzip |
 | --------------------------------------------------- | ---: | ---: |
-| `main` (estimator entry)                            |  620 |  190 |
-| `worker` (simulation worker)                        |  175 |   52 |
+| `main` (estimator entry)                            |  640 |  195 |
+| `worker` (simulation worker)                        |  185 |   55 |
 | `about` (About page entry, with the method doc)     |  100 |   35 |
 | `doc:simulation-model` (fetched on demand)          |  446 |  153 |
 | `doc:sanity-check` (fetched on demand; optional)    |   56 |   19 |
@@ -53,7 +53,11 @@ document (`.htm`) in `dist/assets/` and checks raw **and gzip** limits independe
 
 Main/worker have tighter limits to protect initial loading; the other limits leave about 5–10% headroom. To raise one on
 purpose, edit `LIMITS_KB` in the script in the same change and explain why. `doc:sanity-check` is skipped when
-`docs/sanity-check.md` is not in the repository.
+`docs/sanity-check.md` is not in the repository. The worker limit went from 175 / 52 to 185 / 55 kB with looped layers
+(shared-weight groups in the parameter count, the memory fit and validation): the worker was at 174.99 kB raw before
+them, with no headroom left. The main limit went from 620 / 190 to 640 / 195 kB with the Inkling-2 families (looped
+Mini, Small): the HF loader maps models in the main thread, so the family mapping, its quantization reader and the loop
+IR land in `main` (614.51 / 184.91 kB before, 628.67 / 189.16 kB after).
 
 `vite.config.ts` marks `src/sim/` and `src/ui/state/` as free of side effects (`treeshake.moduleSideEffects`, for the
 app and for the worker build), so the bundler drops the unused parts of barrel files. Without it the worker also

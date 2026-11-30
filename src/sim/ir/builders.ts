@@ -18,6 +18,9 @@
  *
  *   [ngram] → [residual_mix] → norm → mixer → residual → residual_mix → norm → ffn → residual
  *
+ * A looped model's repeat (`loopGate`, {@link LoopGateBlock}) adds a `loop_gate` right before each sublayer's
+ * pre-norm (after its `residual_mix` or `hc_pre`): `mixer_loop_gate` and `ffn_loop_gate`.
+ *
  * Defaults (when a field is omitted): activation `'silu'`, gated `true`, norm `'rmsnorm'`, rope `true`,
  * convKernel 4, outputGate `false`, residual `{ kind: 'plain' }`, finalNorm `'rmsnorm'`, residualStreams 1;
  * every other boolean `false`, every other count 0, every other optional field absent.
@@ -37,6 +40,7 @@ import type {
   ModelSpec,
   MoeBlock,
   NgramEmbeddingBlock,
+  LoopGateBlock,
   ResidualMixBlock,
   SparseSelection,
 } from './model';
@@ -232,6 +236,21 @@ export interface DecoderLayerParams {
     /** Taps. Unit: tokens. */
     kernel: number;
   };
+  /**
+   * Loop message gates of a looped model's repeat (see {@link LoopGateBlock}): a `mixer_loop_gate` of `mixerGates`
+   * gates before the mixer and an `ffn_loop_gate` of `ffnGates` before the ffn (a count of 0 leaves that block out);
+   * absent = none. Inkling-2-Mini passes ≥ 2: rank 64, 3 + 1 gates, 2 message candidates.
+   */
+  loopGate?: {
+    /** Rank r of each gate. Unit: elements. */
+    rank: number;
+    /** Gates before the mixer (Inkling-2: q, k, v inputs, 3). Count. */
+    mixerGates: number;
+    /** Gates before the ffn (Inkling-2: 1). Count. */
+    ffnGates: number;
+    /** Candidates of each gate's message read (Inkling-2: 2; 0 = no read). Count. */
+    messageCandidates: number;
+  };
   /** Layer display name (default 'layer'). */
   name?: string;
 }
@@ -353,13 +372,37 @@ function ffnBlock(hidden: number, f: FfnParams): BlockSpec {
   }
 }
 
+/** The `loop_gate` block of one sublayer (`prefix` 'mixer' or 'ffn'), if `p.loopGate` gives it any gates. */
+function loopGateBlocks(
+  p: Pick<DecoderLayerParams, 'hidden' | 'loopGate'>,
+  prefix: 'mixer' | 'ffn',
+): LoopGateBlock[] {
+  const g = p.loopGate;
+  if (g === undefined) return [];
+  const gates = prefix === 'mixer' ? g.mixerGates : g.ffnGates;
+  if (gates === 0) return [];
+  return [
+    {
+      kind: 'loop_gate',
+      name: `${prefix}_loop_gate`,
+      dim: p.hidden,
+      rank: g.rank,
+      gates,
+      messageCandidates: g.messageCandidates,
+    },
+  ];
+}
+
 /**
  * One sublayer (`prefix` 'mixer' or 'ffn') with its residual handling: plain `norm → branch → [short_conv] →
  * [post-norm] → residual`, hyper `hc_pre → [norm] → branch → [short_conv] → [post-norm] → hc_post`, or
  * attn_res `[residual_mix] → norm → branch → [short_conv] → [post-norm] → residual`.
  */
 function sublayerBlocks(
-  p: Pick<DecoderLayerParams, 'hidden' | 'norm' | 'residual' | 'shortConv' | 'postNorms'>,
+  p: Pick<
+    DecoderLayerParams,
+    'hidden' | 'norm' | 'residual' | 'shortConv' | 'postNorms' | 'loopGate'
+  >,
   prefix: 'mixer' | 'ffn',
   branch: BlockSpec,
 ): BlockSpec[] {
@@ -376,6 +419,7 @@ function sublayerBlocks(
       dim: h,
       ...residual.pre,
     });
+    blocks.push(...loopGateBlocks(p, prefix));
     if (residual.subNorms) blocks.push({ kind: 'norm', name: preNormName, norm, dim: h });
   } else {
     if (residual.kind === 'attn_res') {
@@ -395,6 +439,7 @@ function sublayerBlocks(
         blocks.push(mix);
       }
     }
+    blocks.push(...loopGateBlocks(p, prefix));
     blocks.push({ kind: 'norm', name: preNormName, norm, dim: h });
   }
   blocks.push(branch);

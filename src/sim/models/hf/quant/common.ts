@@ -81,6 +81,12 @@ export interface SchemeReading {
   ignoreLists: { label: string; patterns: string[] }[];
   /** Notes from reading (approximations, unknown fields). */
   notes: string[];
+  /**
+   * True when the scheme's per-layer formats are authoritative (Inkling-2 `parameter_groups`: experts NVFP4 in the
+   * first layers, MXFP8 in the last): `assemble.ts` then keeps each class's minority layers as
+   * `QuantConfig.layerModules` instead of only noting them. Absent = majority per class (with a note).
+   */
+  perLayer?: boolean;
 }
 
 /** What every reader gets besides its own config object. */

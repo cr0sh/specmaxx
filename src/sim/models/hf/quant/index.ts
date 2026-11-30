@@ -2,6 +2,8 @@
  * Quant-default derivation: read a repo's quantization metadata and pick the formats to simulate with.
  *
  * Source, first found wins:
+ * 0. `hf_quant_config.json` with `quant_method: "inkling2"` (Inkling-2 parameter groups, `inkling2.ts`): the
+ *    authoritative per-tensor list, while the same repos' config.json block is a terse `{modelopt, NVFP4}` label;
  * 1. `params.json` `quantization_config` (Mistral consolidated exports; the repo has no config.json of its own,
  *    so config.json's block would be the base model's);
  * 2. config.json `quantization_config` (top level, else `text_config` / `llm_config`), dispatched on
@@ -25,6 +27,7 @@ import { readExl3 } from './exl3';
 import { readCompressedTensors } from './compressedTensors';
 import { mistralCacheFlags, readFp8, readMistralParamsQuantization } from './fp8';
 import { readAutoRound, readAwq, readGptq } from './gptq';
+import { isInkling2QuantConfig, readInkling2 } from './inkling2';
 import { readMlx } from './mlx';
 import { isModeloptFp8, readModelopt, readModeloptMixed } from './modelopt';
 import { buildProbes } from './moduleClass';
@@ -153,7 +156,9 @@ export function deriveQuantDefaults(input: QuantInputs): QuantDefaults {
 
   // The first source found wins (see the module comment).
   let picked: { reading: SchemeReading | null; meta: unknown } = { reading: null, meta: undefined };
-  if (paramsQc) picked = read(paramsQc, 'params.json');
+  if (isInkling2QuantConfig(input.hfQuantConfig))
+    picked = { reading: readInkling2(input.hfQuantConfig, ctx), meta: input.hfQuantConfig };
+  else if (paramsQc) picked = read(paramsQc, 'params.json');
   else if (usableConfig && mlx && isMlxShape(usableConfig))
     picked = { reading: readMlx(mlx, ctx), meta: mlx };
   else if (usableConfig) picked = read(usableConfig, 'quantization_config');

@@ -487,6 +487,41 @@ const FAMILY_NAMING: Record<string, NamingVariant[]> = {
       ],
     },
   ],
+  // Inkling-2 / Inkling-2-Mini (transformers `modeling_inkling2*.py`; tensor names from the safetensors headers): gen-1
+  // names plus the attention output gate and, in the loop core only, the loop gates (`controllers.*`, IR `loop_gate`,
+  // module `residual_mixer`; probed in every layer, where absent they read as unconverted). No shared or dense MLPs.
+  inkling2: [
+    {
+      prefix: 'model.llm.',
+      top: [
+        { leaf: 'model.llm.unembed', cls: 'lm_head' },
+        { leaf: 'model.llm.embed', cls: 'embeddings', kind: 'embedding' },
+      ],
+      groups: [
+        {
+          leaves: [
+            ...leaves(
+              'attn',
+              ['wq_du', 'wk_dv', 'wv_dv', 'wo_ud', 'wr_du', 'gate_attn'],
+              'attention',
+            ),
+            { leaf: 'attn.rel_logits_proj.proj', cls: 'attention', weight: 0.1 },
+            ...leaves('mlp.experts', ['w13_weight', 'w2_weight'], 'routed_experts', {
+              where: 'moe',
+            }),
+            ...['attn', 'k', 'v', 'mlp'].flatMap((g) =>
+              leaves(
+                `controllers.${g}`,
+                ['down_weight', 'forget_weight', 'gain_weight'],
+                'residual_mixer',
+                { weight: 0.1 },
+              ),
+            ),
+          ],
+        },
+      ],
+    },
+  ],
   nemotron_h: [
     { prefix: 'backbone.', lm: 'lm_head' },
     { prefix: 'language_model.backbone.', lm: 'language_model.lm_head' },
@@ -560,6 +595,7 @@ export function familyKey(top: JsonObject, text: JsonObject): string {
     if (t.startsWith('glm5_next')) return 'glm5_next';
     if (t.startsWith('glm_moe_dsa')) return 'glm_moe_dsa';
     if (t.startsWith('mistral_large4')) return 'mistral_large4';
+    if (t.startsWith('inkling2')) return 'inkling2';
     if (t.startsWith('inkling')) return 'inkling';
     if (t.startsWith('nemotron_h')) return 'nemotron_h';
     if (t.startsWith('muse_spark')) return 'muse_spark';

@@ -4,11 +4,12 @@
  * Per class: inside each layer, the probes (projections) vote with their size weight; across layers, each
  * layer votes once. The winner is the class format; layers or projections with another format are listed in a
  * note (e.g. "routed_experts: layer 2 stays bf16"). `weights` is the bulk class's format (routed experts in a
- * MoE model, else the dense MLP); `modules` lists every class whose format differs from its default.
+ * MoE model, else the dense MLP); `modules` lists every class whose format differs from its default. A reading with
+ * `perLayer` (Inkling-2) also keeps the minority layers of each weight class as `QuantConfig.layerModules`.
  */
 
 import type { Dtype, TensorFormat } from '../../../ir/dtype';
-import type { ModuleQuant, QuantConfig, WeightModule } from '../../../ir/model';
+import type { LayerModuleQuant, ModuleQuant, QuantConfig, WeightModule } from '../../../ir/model';
 import { WEIGHT_MODULE_FALLBACK } from '../../../ir/model';
 import type { ModuleClass, Probe, SchemeContext, SchemeReading } from './common';
 import { describeFormat, formatKey, formatRanges, moduleFormat } from './common';
@@ -133,8 +134,38 @@ function sameTensor(a: TensorFormat, b: TensorFormat): boolean {
   return formatKey({ weights: a }) === formatKey({ weights: b });
 }
 
+/** Contiguous `[from, to)` ranges of a set of layer indices, ascending: [20, 21, 22, 23] → [{ from: 20, to: 24 }]. */
+function contiguousRanges(layers: readonly number[]): { from: number; to: number }[] {
+  const ranges: { from: number; to: number }[] = [];
+  for (const l of [...layers].sort((a, b) => a - b)) {
+    const last = ranges.at(-1);
+    if (last !== undefined && last.to === l) last.to = l + 1;
+    else ranges.push({ from: l, to: l + 1 });
+  }
+  return ranges;
+}
+
+/**
+ * Per-layer overrides from the minority layers of every weight class (for a `perLayer` reading): one entry per
+ * contiguous range of decoder layers whose class format differs from the class's majority, in `MODULE_ORDER`.
+ * Inkling-2-Mini: `[{ layers: { from: 20, to: 24 }, modules: { routed_experts: mxfp8 W8A8 } }]`.
+ */
+function layerModuleOverrides(decisions: Map<ModuleClass, ClassDecision>): LayerModuleQuant[] {
+  const out: LayerModuleQuant[] = [];
+  for (const cls of MODULE_ORDER) {
+    const d = decisions.get(cls);
+    if (!d) continue;
+    for (const m of d.minorityLayers.values()) {
+      const layers = m.layers.filter((l) => l >= 0);
+      for (const range of contiguousRanges(layers))
+        out.push({ layers: range, modules: { [cls]: m.format } });
+    }
+  }
+  return out;
+}
+
 /** Notes for the split classes. */
-function splitNotes(cls: ModuleClass, d: ClassDecision): string[] {
+function splitNotes(cls: ModuleClass, d: ClassDecision, perLayer: boolean): string[] {
   const notes: string[] = [];
   for (const m of d.minorityLayers.values()) {
     const layers = m.layers.filter((l) => l >= 0);
@@ -142,7 +173,7 @@ function splitNotes(cls: ModuleClass, d: ClassDecision): string[] {
     const what = layers.length === 1 ? `layer ${layers[0]}` : `layers ${formatRanges(layers)}`;
     notes.push(
       `${cls}: ${describeFormat(d.format)} in ${d.layerCount - layers.length} of ${d.layerCount} layers; ` +
-        `${what} ${layers.length === 1 ? 'is' : 'are'} ${describeFormat(m.format)} (majority used)`,
+        `${what} ${layers.length === 1 ? 'is' : 'are'} ${describeFormat(m.format)} (${perLayer ? 'kept per layer' : 'majority used'})`,
     );
   }
   for (const m of d.minorityLeaves.values()) {
@@ -206,7 +237,8 @@ export function assemble(reading: SchemeReading, set: ProbeSet, ctx: SchemeConte
   for (const [cls, ps] of byClass) decisions.set(cls, decideClass(ps, resolved));
 
   const notes = [...reading.notes];
-  for (const [cls, d] of decisions) notes.push(...splitNotes(cls, d));
+  const perLayer = reading.perLayer === true;
+  for (const [cls, d] of decisions) notes.push(...splitNotes(cls, d, perLayer));
   notes.push(...unknownIgnoreNotes(reading, set.probes, set.layout.numLayers));
 
   const hasMoe = set.layout.mlp.includes('moe') && decisions.has('routed_experts');
@@ -236,6 +268,10 @@ export function assemble(reading: SchemeReading, set: ProbeSet, ctx: SchemeConte
     if (!sameFormat(d.format, fallback)) modules[cls] = d.format;
   }
   if (Object.keys(modules).length > 0) quant.modules = modules;
+  if (perLayer) {
+    const layerModules = layerModuleOverrides(decisions);
+    if (layerModules.length > 0) quant.layerModules = layerModules;
+  }
 
   const hp: TensorFormat = { dtype: highPrecision };
   const embed = decisions.get('embeddings')?.format.weights;
@@ -254,6 +290,7 @@ export function assemble(reading: SchemeReading, set: ProbeSet, ctx: SchemeConte
   if (reading.indexerKeyCache) explicit.push('indexerKeyCache');
   if (quant.modules) explicit.push('modules');
   if (quant.lookupTables) explicit.push('lookupTables');
+  if (quant.layerModules) explicit.push('layerModules');
 
   return {
     quant,

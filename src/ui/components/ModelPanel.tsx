@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { getHfToken, setHfToken, clearHfToken } from '../../hf/token';
+import { distinctWeightLayers } from '../../sim/ir/loop';
 import { countParams, activeParamsPerToken } from '../../sim/ir/params';
 import { formatParams, lookupTableParams, MODEL_SHORTLIST, type LoadedModel } from '../state';
 import { Panel } from './Panel';
@@ -31,6 +32,8 @@ export function ModelPanel({
 }: ModelPanelProps) {
   const [token, setToken] = useState('');
   const [hasToken, setHasToken] = useState(() => !!getHfToken());
+  // Looped models run some weight layers more than once: `layers` lists every application.
+  const distinct = loaded ? distinctWeightLayers(loaded.model) : 0;
   return (
     <Panel title="Model" value={loaded?.label ?? id} open>
       <div className="model-entry">
@@ -110,6 +113,19 @@ export function ModelPanel({
             {formatParams(countParams(loaded.model))} total,{' '}
             {formatParams(activeParamsPerToken(loaded.model))} active, {loaded.model.layers.length}{' '}
             layers
+            {distinct < loaded.model.layers.length && (
+              <>
+                {' '}
+                <span data-testid="distinct-layers">({distinct} distinct)</span>{' '}
+                <HelpIcon term="Looped layers">
+                  {helpLines([
+                    'Some layers run several times per token with the same weights.',
+                    'Layers counts every run; distinct counts the stored weights.',
+                    'Each run costs compute, weight reads and KV cache.',
+                  ])}
+                </HelpIcon>
+              </>
+            )}
           </p>
           {lookupTableParams(loaded.model) > 0 && (
             <p data-testid="ngram-params">

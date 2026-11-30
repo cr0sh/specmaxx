@@ -96,7 +96,7 @@ import type {
   StageResult,
 } from './types';
 import { DEFAULT_DISPATCH_SEC_PER_KERNEL, stageKernelCount, withDispatch } from './dispatch';
-import { validateInput } from './validate';
+import { sharedWeightStageWarnings, validateInput } from './validate';
 import { lookupTableConfig } from './offloadRules';
 
 /**
@@ -587,6 +587,7 @@ export function simulate(input: SimInput, run: SimulateRunOptions = {}): SimResu
     ...hw.notes,
     ...checkPlacement(parallel, hw.topology).warnings,
     ...crossStageWarnings(model, parallel.pp),
+    ...sharedWeightStageWarnings(model, parallel.pp),
   ];
   // Inter-node host staging (docs §6 "Inter-node host staging"): a dedicated-memory device without a GPUDirect path
   // over the inter-node link stages every inter-node message through host memory. Absent ⇒ the paths of before.

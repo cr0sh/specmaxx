@@ -10,6 +10,7 @@
 import { opBytes } from '../ir/metrics';
 import type { CollectiveOp, Op } from '../ir/ops';
 import type { BlockSpec, DraftSpec, ModelSpec, ParallelConfig, QuantConfig } from '../ir/model';
+import { weightLayerIds } from '../ir/loop';
 import { actBpe, stepTokens } from './common';
 import { csaSequenceStateBytes, lowerCsa } from './csa';
 import { lowerEmbedding } from './embedding';
@@ -18,6 +19,7 @@ import { lowerHead } from './head';
 import { lowerHcPost, lowerHcPre } from './hyperConnection';
 import { linearAttentionSequenceStateBytes, lowerLinearAttention } from './linearAttention';
 import { lowerMla, mlaSequenceStateBytes } from './mla';
+import { lowerLoopGate } from './loopGate';
 import { lowerMlp } from './mlp';
 import { lowerMoe, moeResidentWeightBytes } from './moe';
 import { lowerNgram, ngramResidentWeightBytes, ngramSequenceStateBytes } from './ngram';
@@ -232,12 +234,14 @@ export function lowerModel(model: ModelSpec, ctx: LoweringContext): LoweredModel
   if (pp < 1 || pp > L)
     throw new Error(`pp (${pp}) must be between 1 and the number of layers (${L})`);
   const stages: LoweredStage[] = [];
+  const ids = weightLayerIds(model);
   for (let s = 0; s < pp; s++) {
     const layers: LoweredLayer[] = [];
     if (s === 0) layers.push({ name: 'embed', layerIndex: null, ops: lowerEmbedding(model, ctx) });
     const [start, end] = stageLayerRange(L, pp, s);
     for (let i = start; i < end; i++) {
-      const ops = model.layers[i].blocks.flatMap((block) => lowerBlock(block, ctx, i));
+      const layerCtx = layerContext(ctx, ids[i]);
+      const ops = model.layers[i].blocks.flatMap((block) => lowerBlock(block, layerCtx, i));
       layers.push({ name: `layer.${i}`, layerIndex: i, ops });
     }
     const stage: LoweredStage = { index: s, layers };
@@ -273,6 +277,24 @@ export function lowerModel(model: ModelSpec, ctx: LoweringContext): LoweredModel
     stages.push(stage);
   }
   return { stages };
+}
+
+/**
+ * The lowering context of a layer whose weight layer id (ir/loop.ts `weightLayerIds`) is `weightLayerId`: `ctx` with
+ * every `quant.layerModules` entry covering that id merged over `quant.modules`, in order (a later entry wins). Returns
+ * `ctx` itself when no entry applies, so models and quant configs without per-layer formats lower exactly as before.
+ * See docs/simulation-model.md §5 "Module formats".
+ */
+export function layerContext(ctx: LoweringContext, weightLayerId: number): LoweringContext {
+  const overrides = ctx.quant.layerModules;
+  if (overrides === undefined) return ctx;
+  let modules: QuantConfig['modules'] | undefined;
+  for (const o of overrides) {
+    // Formula: modules(id) = modules ⊕ { o.modules : o.layers.from ≤ id < o.layers.to }, later entries winning
+    if (weightLayerId >= o.layers.from && weightLayerId < o.layers.to)
+      modules = { ...(modules ?? ctx.quant.modules), ...o.modules };
+  }
+  return modules === undefined ? ctx : { ...ctx, quant: { ...ctx.quant, modules } };
 }
 
 /**
@@ -327,6 +349,8 @@ export function lowerBlock(block: BlockSpec, ctx: LoweringContext, layerIndex?: 
       return lowerNgram(block, ctx, layerIndex);
     case 'short_conv':
       return lowerShortConv(block, ctx);
+    case 'loop_gate':
+      return lowerLoopGate(block, ctx);
     default: {
       const _never: never = block;
       throw new Error(`unknown block ${JSON.stringify(_never)}`);
@@ -364,6 +388,7 @@ export function blockResidentWeightBytes(
     case 'hc_pre':
     case 'hc_post':
     case 'short_conv':
+    case 'loop_gate':
     case 'mlp': {
       const oneTokenStep: LoweringContext = { ...ctx, phase: 'decode', seqs: 1, qLen: 1, kvLen: 2 };
       // Formula: W_block = Σ_ops weightBytes(op) over a one-token step
@@ -407,6 +432,7 @@ export function blockSequenceStateBytes(
     case 'moe':
     case 'hc_pre':
     case 'hc_post':
+    case 'loop_gate':
       return 0;
     default: {
       const _never: never = block;

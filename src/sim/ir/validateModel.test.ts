@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { decoderLayer, decoderModel, type HcPreParams, type MixerParams } from './builders';
-import type { IndexerSpec, ModelSpec } from './model';
+import type { IndexerSpec, LayerSpec, ModelSpec } from './model';
+import { TINY_LOOPED } from '../models/referenceLooped';
 import { modelSpecErrors } from './validateModel';
 import { REF_DENSE_8B, TINY_HC_NGRAM, TINY_HYBRID, TINY_MLA_SPARSE } from '../models/reference';
 
@@ -321,5 +322,86 @@ describe('modelSpecErrors', () => {
     expect(errors.some((e) => /outputDim 512 must equal residualStreams·hidden 128/.test(e))).toBe(
       true,
     );
+  });
+});
+
+describe('weightsFromLayer (looped layers)', () => {
+  /** TINY_LOOPED with layer `i` replaced by `patch(layer)`. */
+  const patched = (i: number, patch: (l: LayerSpec) => LayerSpec): ModelSpec => ({
+    ...TINY_LOOPED,
+    layers: TINY_LOOPED.layers.map((l, j) => (j === i ? patch(l) : l)),
+  });
+
+  it('a looped model built by layerApplications is valid', () => {
+    expect(modelSpecErrors(TINY_LOOPED)).toEqual([]);
+  });
+
+  it('a forward or self reference is rejected', () => {
+    expect(modelSpecErrors(patched(1, (l) => ({ ...l, weightsFromLayer: 3 })))).toContain(
+      'layer 1: weightsFromLayer 3 must be an earlier layer index',
+    );
+    expect(modelSpecErrors(patched(3, (l) => ({ ...l, weightsFromLayer: 3 })))).toContain(
+      'layer 3: weightsFromLayer 3 must be an earlier layer index',
+    );
+    expect(modelSpecErrors(patched(3, (l) => ({ ...l, weightsFromLayer: 0.5 })))).toContain(
+      'layer 3: weightsFromLayer 0.5 must be an earlier layer index',
+    );
+  });
+
+  it('a chain (pointing at a layer that itself re-uses weights) is rejected', () => {
+    // Layer 5 (layer.1.pass2) pointing at layer 3 (layer.1.pass1) instead of the owner 1.
+    expect(modelSpecErrors(patched(5, (l) => ({ ...l, weightsFromLayer: 3 })))).toEqual([
+      "layer 5: weightsFromLayer 3 does not own its weights (it uses layer 1's): point at the owner",
+    ]);
+  });
+
+  it('an owner with other weight shapes is rejected', () => {
+    // Layer 3 (a MoE core layer) pointing at layer 0 (dense ffn `mlp`): the owner's mlp is missing.
+    expect(modelSpecErrors(patched(3, (l) => ({ ...l, weightsFromLayer: 0 })))).toEqual([
+      "layer 3: weightsFromLayer 0: the owner's mlp block mlp#0 is missing",
+    ]);
+    // Same block name, other shape: a repeat whose MoE has 4 experts instead of 8.
+    const smaller = patched(3, (l) => ({
+      ...l,
+      blocks: l.blocks.map((b) => (b.kind === 'moe' ? { ...b, experts: 4 } : b)),
+    }));
+    expect(modelSpecErrors(smaller)).toEqual([
+      "layer 3: weightsFromLayer 1: moe block moe#0 differs from the owner's moe",
+    ]);
+  });
+
+  it('repeats may carry extra blocks the owner does not run (a loop gate), equal across repeats', () => {
+    const gate = (dim: number) => ({
+      kind: 'short_conv' as const,
+      name: 'loop_gate',
+      dim,
+      kernel: 4,
+    });
+    const withGate = (dimAt5: number): ModelSpec => ({
+      ...TINY_LOOPED,
+      layers: TINY_LOOPED.layers.map((l, j) =>
+        l.weightsFromLayer === undefined
+          ? l
+          : { ...l, blocks: [gate(j === 5 ? dimAt5 : 128), ...l.blocks] },
+      ),
+    });
+    expect(modelSpecErrors(withGate(128))).toEqual([]);
+    expect(modelSpecErrors(withGate(64))).toEqual([
+      "layer 5: weightsFromLayer 1: short_conv block loop_gate#0 differs from layer 3's",
+    ]);
+  });
+
+  it('draft layers may not re-use weights', () => {
+    const model: ModelSpec = {
+      ...REF_DENSE_8B,
+      draft: {
+        kind: 'mtp',
+        layers: [{ ...REF_DENSE_8B.layers[0], name: 'mtp.0', weightsFromLayer: 0 }],
+        hiddenProj: true,
+      },
+    };
+    expect(modelSpecErrors(model)).toEqual([
+      'draft mtp.0: weightsFromLayer is only supported on target layers',
+    ]);
   });
 });

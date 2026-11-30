@@ -133,6 +133,25 @@ const SHORTLIST: ShortlistCase[] = [
     kvCache: 'bf16',
   },
   {
+    // Looped: 24 weight layers, core 6–17 run 3× → 48 applications; the 24 repeats carry 2 loop gates each.
+    id: 'thinkingmachines/Inkling-2-Mini',
+    family: 'inkling2',
+    paramCheck: 'ok',
+    layers: 48,
+    mix: { 'gqa:swa': 40, 'gqa:full': 8, short_conv: 96, moe: 48, loop_gate: 48 },
+    weights: 'nvfp4',
+    kvCache: 'bf16',
+  },
+  {
+    id: 'thinkingmachines/Inkling-2-small',
+    family: 'inkling2',
+    paramCheck: 'ok',
+    layers: 48,
+    mix: { 'gqa:swa': 40, 'gqa:full': 8, short_conv: 96, moe: 48 },
+    weights: 'nvfp4',
+    kvCache: 'bf16',
+  },
+  {
     id: 'MiniMaxAI/MiniMax-M3',
     family: 'minimax',
     paramCheck: 'ok',

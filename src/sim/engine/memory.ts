@@ -8,6 +8,7 @@
 
 import { matrixStoredBytes, type TensorFormat } from '../ir/dtype';
 import { opBytes } from '../ir/metrics';
+import { weightGroupBlocks, weightGroups, weightLayerIds, type GroupBlock } from '../ir/loop';
 import type { DraftSpec, LayerSpec, ModelSpec } from '../ir/model';
 import type { TransferOp } from '../ir/ops';
 import { draftResidentWeightBytes, draftSequenceStateBytes } from '../lower/draft';
@@ -20,6 +21,7 @@ import { lmHeadFormat, lmHeadResidentWeightBytes, lmHeadVocabShard } from '../lo
 import {
   blockResidentWeightBytes,
   blockSequenceStateBytes,
+  layerContext,
   stageLayerRange,
   type LoweredModel,
   type LoweringContext,
@@ -142,6 +144,19 @@ export function sameStoredFormat(a: TensorFormat, b: TensorFormat): boolean {
 }
 
 /**
+ * The weight-bearing blocks one device of a stage holding layers `[start, end)` stores: every block of each layer
+ * without a loop; with looped layers, each weight group with members in the range once, as the distinct blocks of
+ * those members (`ir/loop.ts: weightGroupBlocks`), so a group run several times on the stage is stored once and a
+ * group whose owner is on an earlier stage is stored again here. Weightless blocks are included (they add 0).
+ */
+function stageWeightBlocks(model: ModelSpec, start: number, end: number): GroupBlock[] {
+  // Formula: blocks_s = ∪_{groups g with members in s} distinct blocks of (members of g in s)
+  return [...weightGroups(model, start, end).values()].flatMap((members) =>
+    weightGroupBlocks(model, members),
+  );
+}
+
+/**
  * Resident weight bytes on one device of stage `s`: the blocks of its layers (all local experts), plus the
  * embedding shard on stage 0 (when the table is on the device) and the LM-head shard (+ final norm) on the last
  * stage. A tied head shares the embedding table only when it is on the same device (pp = 1, and the embedding is not
@@ -149,16 +164,19 @@ export function sameStoredFormat(a: TensorFormat, b: TensorFormat): boolean {
  * and is counted in full. (Validation rejects an off-device embedding on a tied model; the on-device condition is a
  * defense.) With weights offloaded (`ctx.offload`), an offloaded MoE layer keeps `C = f·E_loc` experts, an
  * off-device table keeps its non-table part (design doc §2.7), and an off-device token embedding leaves stage 0.
+ * Shared loop weights (`LayerSpec.weightsFromLayer`) are stored once per stage: each weight group with a member in
+ * the stage counts the distinct blocks of its members in the stage once ({@link stageWeightBlocks}); a stage that
+ * holds only repeats of an owner on another stage holds its own copy. Each block is in its layer's formats
+ * (`QuantConfig.layerModules` by weight layer id, `lower/lower.ts: layerContext`).
  * Unit: bytes.
  */
 export function stageWeightBytes(model: ModelSpec, ctx: LoweringContext, s: number): number {
   const pp = ctx.parallel.pp;
   const [start, end] = stageLayerRange(model.layers.length, pp, s);
   let layerBytes = 0;
-  for (let i = start; i < end; i++) {
-    for (const block of model.layers[i].blocks)
-      layerBytes += blockResidentWeightBytes(block, ctx, i);
-  }
+  const ids = weightLayerIds(model);
+  for (const { layerIndex, block } of stageWeightBlocks(model, start, end))
+    layerBytes += blockResidentWeightBytes(block, layerContext(ctx, ids[layerIndex]), layerIndex);
   const embedBytes = s === 0 ? embeddingResidentWeightBytes(model, ctx) : 0;
   let headBytes = s === pp - 1 ? lmHeadResidentWeightBytes(model, ctx) : 0;
   if (
@@ -176,8 +194,8 @@ export function stageWeightBytes(model: ModelSpec, ctx: LoweringContext, s: numb
     );
     headBytes -= headMatrixBytes;
   }
-  // Formula: W_s = Σ_{blocks of s} W_block + [s = 0 ∧ emb on device] W_emb + [s = pp−1] W_head
-  //          (tied, pp = 1, emb on device, same format: matrix once)
+  // Formula: W_s = Σ_{blocks_s (each weight group once)} W_block + [s = 0 ∧ emb on device] W_emb
+  //          + [s = pp−1] W_head   (tied, pp = 1, emb on device, same format: matrix once)
   // See docs/simulation-model.md §8 ("Memory fit"), §12 ("Token embedding off-device")
   return layerBytes + embedBytes + headBytes;
 }
@@ -291,16 +309,14 @@ export function stageActivationPeakBytes(lowered: LoweredModel[], s: number): nu
 
 /**
  * Bytes of n-gram table shards resident on one device of stage `s` (included in {@link stageWeightBytes}; 0 for
- * off-device tables). Unit: bytes.
+ * off-device tables; a shared loop weight group once per stage, as there). Unit: bytes.
  */
 export function stageLookupTableBytes(model: ModelSpec, ctx: LoweringContext, s: number): number {
   const [start, end] = stageLayerRange(model.layers.length, ctx.parallel.pp, s);
   let bytes = 0;
-  for (let i = start; i < end; i++) {
-    if (tablePlacementAt(ctx, i) !== undefined) continue;
-    for (const block of model.layers[i].blocks) {
-      if (block.kind === 'ngram_embedding') bytes += ngramTableShardBytes(block, ctx);
-    }
+  for (const { layerIndex, block } of stageWeightBlocks(model, start, end)) {
+    if (block.kind === 'ngram_embedding' && tablePlacementAt(ctx, layerIndex) === undefined)
+      bytes += ngramTableShardBytes(block, ctx);
   }
   // Formula: W_tables,s = Σ_{on-device tables of s} ngramTableShardBytes(block, ctx)
   // The same ownership as lowering (TP×DP with sharing); docs §5 "Lookup tables across DP".
@@ -466,7 +482,9 @@ export function tierBytesTotal(b: TierBytes): number {
  * `draftExperts`. Stage 0 with the token embedding off-device adds its shard `ceil(vocab/tp)·h·bpe(emb)` to its tier
  * (`tokenEmbeddings`). With KV-cache offload, `kv` gives the live sequences and their context: each tier t (host RAM,
  * SSD, remote pool) holds `B_r·f_t·S_off,s` (`kvCache`; f_ram = (1 − f_dev)·ramShare, f_ssd = (1 − f_dev)·nvmeShare,
- * f_pool = (1 − f_dev)·remotePoolShare); absent `kv` = 0. Only the KV cache may land on the remote pool.
+ * f_pool = (1 − f_dev)·remotePoolShare); absent `kv` = 0. Only the KV cache may land on the remote pool. Shared
+ * loop weights (`weightsFromLayer`) count once per stage, as in {@link stageWeightBytes}; validation keeps every
+ * layer of a weight group under the same placement rule, so any member's placement stands for all of them.
  * Unit: bytes per device.
  */
 export function stageTierBreakdown(
@@ -481,27 +499,26 @@ export function stageTierBreakdown(
     remote_pool: emptyTierBytes(),
   };
   const [start, end] = stageLayerRange(model.layers.length, ctx.parallel.pp, s);
-  for (let i = start; i < end; i++) {
-    const layer = model.layers[i];
+  // A weight group with several members on this stage stores its blocks once (each member's KV is counted below).
+  const ids = weightLayerIds(model);
+  for (const { layerIndex: i, block } of stageWeightBlocks(model, start, end)) {
     const experts = expertPlacementAt(ctx, i);
     const tables = tablePlacementAt(ctx, i);
-    for (const block of layer.blocks) {
-      if (block.kind === 'moe' && experts !== undefined) {
-        // Formula: tier += E_loc·W_expert
-        bytes[experts.tier].routedExperts += moeLocalExpertBytes(block, ctx);
-      } else if (block.kind === 'ngram_embedding' && tables !== undefined) {
-        const shard = ngramTableShardBytes(block, ctx);
-        const { scaleBytes } = tableRowBytes(lookupTableFormat(ctx), block.rowDim);
-        if (tables.scaleLayout === 'pinned_host' && scaleBytes > 0) {
-          // Formula: nvme += shard − scales;  host_ram += ceil(rows/tp)·scaleBytes   (dedicated memory)
-          // Formula: nvme += shard − scales;  the scales are device bytes             (unified: see stageWeightBytes)
-          const scales = Math.ceil(block.tableRows / ctx.parallel.tp) * scaleBytes;
-          bytes[tables.tier].lookupTables += shard - scales;
-          if (ctx.offload?.hostRamIsDevice !== true) bytes.host_ram.lookupTables += scales;
-        } else {
-          // Formula: tier += ceil(rows/tp)·d·bpe(lookup)
-          bytes[tables.tier].lookupTables += shard;
-        }
+    if (block.kind === 'moe' && experts !== undefined) {
+      // Formula: tier += E_loc·W_expert
+      bytes[experts.tier].routedExperts += moeLocalExpertBytes(block, layerContext(ctx, ids[i]));
+    } else if (block.kind === 'ngram_embedding' && tables !== undefined) {
+      const shard = ngramTableShardBytes(block, ctx);
+      const { scaleBytes } = tableRowBytes(lookupTableFormat(ctx), block.rowDim);
+      if (tables.scaleLayout === 'pinned_host' && scaleBytes > 0) {
+        // Formula: nvme += shard − scales;  host_ram += ceil(rows/tp)·scaleBytes   (dedicated memory)
+        // Formula: nvme += shard − scales;  the scales are device bytes             (unified: see stageWeightBytes)
+        const scales = Math.ceil(block.tableRows / ctx.parallel.tp) * scaleBytes;
+        bytes[tables.tier].lookupTables += shard - scales;
+        if (ctx.offload?.hostRamIsDevice !== true) bytes.host_ram.lookupTables += scales;
+      } else {
+        // Formula: tier += ceil(rows/tp)·d·bpe(lookup)
+        bytes[tables.tier].lookupTables += shard;
       }
     }
   }

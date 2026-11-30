@@ -54,6 +54,23 @@ describe('applyQuantOverride', () => {
     expect(q.lookupTables).toEqual(deepseek.quant.lookupTables);
   });
 
+  it('weights: per-layer module formats (layerModules) are dropped too, so no layer keeps its checkpoint format', () => {
+    const inkling = defaults('thinkingmachines/Inkling-2-Mini');
+    // The checkpoint's MXFP8 experts in its last layers are a per-layer override.
+    expect(inkling.quant.layerModules?.length).toBeGreaterThan(0);
+    const q = applyQuantOverride(inkling.quant, { weights: 'fp8_e4m3' });
+    expect(q.weights).toEqual({ dtype: 'fp8_e4m3' });
+    expect(q.modules).toBeUndefined();
+    expect(q.layerModules).toBeUndefined();
+    expect(inkling.quant.layerModules).toBeDefined(); // not mutated
+    const exl3 = applyQuantOverride(inkling.quant, { weights: 'exl3', bpw: 4 });
+    expect(exl3.layerModules).toBeUndefined();
+    // Without a weights override the per-layer formats stay.
+    expect(applyQuantOverride(inkling.quant, { kvCache: 'fp8_e4m3' }).layerModules).toEqual(
+      inkling.quant.layerModules,
+    );
+  });
+
   it('activations: set, per-module gemmInput kept unless the weights are overridden too', () => {
     const a = applyQuantOverride(nvfp4.quant, { activations: 'fp8_e4m3' });
     expect(a.activations).toBe('fp8_e4m3');
@@ -138,6 +155,12 @@ describe('resolvedDefault', () => {
   it('names the EXL3 bits per weight', () => {
     const d = defaults('bertholomus/DeepSeek-V4.1-Flash-1017-EXL3-2.5bpw', 'quant');
     expect(resolvedDefault(d.quant, 'weights').label).toBe('exl3 2.52bpw');
+  });
+  it('lists per-layer formats (layerModules) with their weight layer ids', () => {
+    const d = defaults('thinkingmachines/Inkling-2-Mini');
+    const w = resolvedDefault(d.quant, 'weights');
+    expect(w.label).toBe('nvfp4 + bf16 + …');
+    expect(w.detail).toMatch(/mxfp8: [^;]*experts \(layers 20–23\)/);
   });
 });
 

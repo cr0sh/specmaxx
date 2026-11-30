@@ -19,6 +19,7 @@ import type {
 } from '../../sim/engine/types';
 import { defaultDraftLength, presetAcceptance, type SpecUseCase } from '../../sim/engine/specdec';
 import { hasOffDevicePlacement } from '../../sim/engine/offloadRules';
+import { weightGroups } from '../../sim/ir/loop';
 import type { BlockDraftSpec, ModelSpec } from '../../sim/ir/model';
 import { modelHasOffloadableKv, modelHasTopKKv } from '../../sim/lower/kvOffload';
 import { hypotheticalDrafter, knownDrafters } from '../../sim/models/hf/drafter';
@@ -144,6 +145,44 @@ export function tableLayerIndices(model: ModelSpec): number[] {
   return model.layers.flatMap((l, i) =>
     l.blocks.some((b) => b.kind === 'ngram_embedding') ? [i] : [],
   );
+}
+
+/**
+ * The layer boundary closest to `b` (clamped to `[0, L]`) that splits no shared weight group of a looped model: every
+ * group (a layer and the later passes that re-use its weights, ir/loop.ts `weightGroups`) lies wholly below the
+ * boundary or wholly at or above it, since the engine rejects placement rules that place one group's layers apart
+ * (engine/validate.ts `sharedWeightPlacementErrors`). A tie goes to the lower boundary (more layers offloaded). For a
+ * model without a loop every boundary is valid, so it returns `b` itself.
+ *
+ * Inkling-2-Mini (core 6..17 × 3 at indices 6..41): valid boundaries are 0..6 and 42..48, so 10 → 6 and 40 → 42.
+ */
+export function sharedWeightBoundary(model: ModelSpec, b: number): number {
+  const L = model.layers.length;
+  const clamped = Math.min(L, Math.max(0, b));
+  // [first, last] member index of every group with more than one member; a single-layer group never splits.
+  const spans = [...weightGroups(model).values()]
+    .filter((m) => m.length > 1)
+    .map((m) => [m[0], m[m.length - 1]] as const);
+  if (spans.length === 0) return clamped;
+  // A boundary x cuts a group when first < x ≤ last; move past the cut group until none is cut.
+  const cut = (x: number) => spans.find(([first, last]) => first < x && x <= last);
+  let down = clamped;
+  for (let s = cut(down); s !== undefined; s = cut(down)) down = s[0];
+  let up = clamped;
+  for (let s = cut(up); s !== undefined; s = cut(up)) up = s[1] + 1;
+  return clamped - down <= up - clamped ? down : up;
+}
+
+/**
+ * `ranges` (contiguous, sorted) with every boundary moved to {@link sharedWeightBoundary}, empty ranges left out. The
+ * ranges stay contiguous, as a boundary shared by two ranges moves the same way for both. Identity without a loop.
+ */
+function snapToWeightGroups(model: ModelSpec, ranges: TierRange[]): TierRange[] {
+  const L = model.layers.length;
+  const snap = (x: number) => (x === 0 || x === L ? x : sharedWeightBoundary(model, x));
+  return ranges
+    .map((r) => ({ ...r, layers: { from: snap(r.layers.from), to: snap(r.layers.to) } }))
+    .filter((r) => r.layers.to > r.layers.from);
 }
 
 /**
@@ -278,6 +317,8 @@ export interface DeploymentResult {
  * - a host-RAM + SSD split (`tier: 'split'`) becomes two rules over disjoint layer ranges (experts: both with the same
  *   f and h; tables: split by table layers, with the same scale layout); a split with an empty side, like a single
  *   tier, becomes the one-rule object form;
+ * - a looped model's range boundaries (the first offloaded layer, a split point) move to the closest boundary that
+ *   keeps every shared weight group on one side (`sharedWeightBoundary`), with a warning when one moved;
  * - spec-dec: MTP needs the checkpoint's head; a block method needs its drafter loaded (`drafter`).
  */
 export function deploymentConfig(
@@ -298,7 +339,14 @@ export function deploymentConfig(
   if (o !== undefined) {
     const out: OffloadConfig = {};
     if (o.experts !== undefined) {
-      const from = o.experts.fromLayer ?? 0;
+      const asked = o.experts.fromLayer ?? 0;
+      // A looped model's shared weight groups are placed alike: the first offloaded layer moves to a group boundary.
+      const from = asked >= layerCount ? asked : sharedWeightBoundary(model, asked);
+      if (from !== asked && hasMoe(model))
+        warn(
+          'offload',
+          `Looped layers share weights across passes, so offloaded layers start at ${from}, not ${asked}.`,
+        );
       if (!hasMoe(model))
         warn('offload', 'The model has no routed experts; expert offload has no effect.');
       else if (from >= layerCount)
@@ -316,7 +364,18 @@ export function deploymentConfig(
           residentFraction,
           hitRatio,
         });
-        const ranges = placementRanges(o.experts.tier, o.experts.split, from, layerCount);
+        const asRequested = placementRanges(o.experts.tier, o.experts.split, from, layerCount);
+        const ranges = snapToWeightGroups(model, asRequested);
+        const moved =
+          ranges.length !== asRequested.length ||
+          ranges.some((r, i) => r.layers.from !== asRequested[i].layers.from);
+        if (moved)
+          warn(
+            'offload',
+            ranges.length > 1
+              ? `Looped layers share weights across passes, so the host RAM / SSD split is at layer ${ranges[1].layers.from}.`
+              : `Looped layers share weights across passes, so every offloaded layer is on ${ranges[0].tier === 'host_ram' ? 'host RAM' : 'SSD'}.`,
+          );
         // One tier (or a split with an empty side): the single-rule object form, as before splits existed.
         out.routedExperts =
           ranges.length === 1 ? rule(ranges[0], from === 0) : ranges.map((r) => rule(r, false));
@@ -348,11 +407,9 @@ export function deploymentConfig(
             ...(scaleLayout !== undefined ? { scaleLayout } : {}),
           };
         };
-        const ranges = tableRanges(
-          o.tables.tier,
-          o.tables.split,
-          tableLayerIndices(model),
-          layerCount,
+        const ranges = snapToWeightGroups(
+          model,
+          tableRanges(o.tables.tier, o.tables.split, tableLayerIndices(model), layerCount),
         );
         out.lookupTables = {
           placements:

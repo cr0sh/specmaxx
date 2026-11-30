@@ -10,8 +10,13 @@ import { gzipSync, brotliCompressSync } from 'node:zlib';
  * HTML, see vite/prerenderDocs.ts); their limits are their size plus about 10%.
  */
 const LIMITS_KB = {
-  main: { raw: 620, gzip: 190 },
-  worker: { raw: 175, gzip: 52 },
+  // Raised from 620 / 190 for the Inkling-2 families (Mini looped, Small) and looped layers: the HF loader maps models in
+  // the main thread, so the family mapping, its quant reader and the loop IR land there (+14 kB raw, mostly
+  // families/inkling2.ts, ir/loop.ts, validation). Main was at 614.51 / 184.91 kB before them and 628.67 / 189.16 kB after.
+  main: { raw: 640, gzip: 195 },
+  // Raised from 175 / 52 for looped layers (shared-weight groups in params, memory fit and validation): the worker was
+  // at 174.99 / 50.98 kB before them and 177.84 / 51.90 kB after.
+  worker: { raw: 185, gzip: 55 },
   about: { raw: 100, gzip: 35 },
   'doc:simulation-model': { raw: 446, gzip: 153 },
   'doc:sanity-check': { raw: 56, gzip: 19 },

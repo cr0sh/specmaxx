@@ -15,6 +15,7 @@ import type {
   MoeBlock,
   ProjectionSpec,
 } from './model';
+import { weightGroupBlocks, weightGroups } from './loop';
 
 /**
  * Per-variant shape constants of the linear-attention variants with ONE fused in_proj (all but `'kda'`), shared by
@@ -256,6 +257,15 @@ export function blockParams(block: BlockSpec): number {
     case 'short_conv':
       // Formula: P_sconv = dim·K (depthwise taps)
       return block.dim * block.kernel;
+    case 'loop_gate': {
+      const h = block.dim;
+      const r = block.rank;
+      // Formula: P_gate = G·(2h·r (down) + 2·r·h (forget, gain)) + [C > 0] G·h (message queries)
+      // See docs/simulation-model.md §2 "Parameter counts", §5 "Loop gates"
+      const perGate = 2 * h * r + 2 * r * h;
+      const queries = block.messageCandidates > 0 ? h : 0;
+      return block.gates * (perGate + queries);
+    }
     default: {
       const _never: never = block;
       throw new Error(`unknown block ${JSON.stringify(_never)}`);
@@ -293,21 +303,48 @@ function outerParams(model: ModelSpec): number {
   return embed + head + finalNormVectors * model.hidden;
 }
 
-/** Logical unsharded total parameters of a model (all experts; a tied embedding counted once). Unit: params. */
+/**
+ * Logical unsharded total parameters of a model (all experts; a tied embedding counted once). Layers sharing weights
+ * (`weightsFromLayer`, looped applications; ir/loop.ts) form one weight group, counted once: the distinct blocks of
+ * its members ({@link weightGroupBlocks}), i.e. the owner's blocks plus any block only its repeats run (a loop gate).
+ * Without a loop every layer is its own group. Unit: params.
+ */
 export function countParams(model: ModelSpec): number {
+  // Formula: P = P_outer + Σ_{weight groups g} Σ_{distinct blocks of g} P_block
+  // See docs/simulation-model.md §2 "Parameter counts", "Looped layers (shared weights)"
   let total = outerParams(model);
-  for (const layer of model.layers) for (const block of layer.blocks) total += blockParams(block);
+  for (const members of weightGroups(model).values()) {
+    for (const { block } of weightGroupBlocks(model, members)) total += blockParams(block);
+  }
   return total;
 }
 
 /**
  * Parameters touched per token: {@link countParams} with every MoE block counting only top-k routed experts and
  * every n-gram table only its gathered rows (embedding and head included, as vendors usually quote "active
- * parameters"). Unit: params.
+ * parameters"). Counts EVERY layer application: in a looped model each pass of the core uses its (shared) weights
+ * again, so this is the EFFECTIVE active count (Inkling-2-Mini's card: 5.4B with 3 passes); see
+ * {@link activeParamsFirstPass} for one pass. Unit: params.
  */
 export function activeParamsPerToken(model: ModelSpec): number {
+  // Formula: P_active,eff = P_outer + Σ_{all layer applications} Σ_blocks P_active,block
   let total = outerParams(model);
   for (const layer of model.layers)
     for (const block of layer.blocks) total += activeBlockParams(block);
+  return total;
+}
+
+/**
+ * Active parameters of ONE pass: like {@link activeParamsPerToken}, but only layers that own their weights (no
+ * `weightsFromLayer`) count, so each distinct weight layer counts once (Inkling-2-Mini's card: 3.4B active). Equal
+ * to {@link activeParamsPerToken} for a model without a loop. Unit: params.
+ */
+export function activeParamsFirstPass(model: ModelSpec): number {
+  // Formula: P_active,1 = P_outer + Σ_{layers without weightsFromLayer} Σ_blocks P_active,block
+  let total = outerParams(model);
+  for (const layer of model.layers) {
+    if (layer.weightsFromLayer !== undefined) continue;
+    for (const block of layer.blocks) total += activeBlockParams(block);
+  }
   return total;
 }

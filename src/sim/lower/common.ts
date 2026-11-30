@@ -43,7 +43,8 @@ export const SHAPE_DEPENDENT_FNS: readonly ShapeDependentFn[] = [
  * is per logit. `situ` ≈ 9 (β·tanh(x/β) 5, sigmoid 3, multiply 1), `situ_mul` ≈ 15 (situ + the tanh bound on `up` 5 +
  * the multiply); `ngram_gate` ≈ 8 (two norm statistics, a dot product, a sigmoid and the fused add); `kv_pool` ≈ 4
  * (softmax weight, multiply, add); `kv_cache_write` 1 (the cast of each stored K/V element into the cache format);
- * `candidate_score` 2 (one multiply-add per rank element); `relu2` 2 (max, square).
+ * `candidate_score` 2 (one multiply-add per rank element); `relu2` 2 (max, square); `loop_gate_mix` ≈ 14 (two tanh
+ * 5 each, `1 − f` 1, two multiplies 2, the add 1).
  * Unit: FLOP/element. See docs/simulation-model.md §3 "Elementwise".
  */
 export const ELEMENTWISE_FLOPS_PER_ELEM: Record<
@@ -72,6 +73,7 @@ export const ELEMENTWISE_FLOPS_PER_ELEM: Record<
   kv_pool: 4,
   kv_cache_write: 1,
   candidate_score: 2,
+  loop_gate_mix: 14,
   copy: 0,
 };
 
